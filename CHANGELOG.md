@@ -7,6 +7,11 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-11-29
+
+- chore: bundle Paymos PHP SDK v1.13.1
+- chore: rebuild canonical CMS package
+
 ## [1.0.5] - 2026-11-28
 
 - fix(fossbilling): CSRF token, add-funds invoices, credit paid once
