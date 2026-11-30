@@ -16,7 +16,7 @@
 - `config.php` 中已配置非空的 FOSSBilling 安装 `salt`
 - 已注册 Paymos 账户，并在 Paymos 控制台中选中目标项目
 
-安装时无需运行 Composer：Paymos PHP SDK（`paymos/php-sdk >= 1.11.0`）已内置在 `modules/Paymos/vendor/` 目录中。后台管理界面与收银台提示内置六种语言：英文、俄文、德文、西班牙文、土耳其文和简体中文（`zh-Hans`）。
+安装时无需运行 Composer：Paymos PHP SDK（`paymos/php-sdk >= 1.12.0`）已内置在 `modules/Paymos/vendor/` 目录中。后台管理界面与收银台提示内置六种语言：英文、俄文、德文、西班牙文、土耳其文和简体中文（`zh-Hans`）。
 
 ## 安装与一键连接
 

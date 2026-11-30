@@ -26,6 +26,7 @@ return [
     'config_connection_label' => '连接',
     'config_connection_connected' => '已连接 — 密钥已在此 FOSSBilling 安装中加密存储',
     'config_connection_disconnected' => '未连接 — 请点击「连接 Paymos」并批准此安装',
+    'config_decryption_error' => '无法解密已保存的 Paymos 凭据。请检查 config.php 中的 salt，或重新连接 Paymos。',
     'config_webhook_url_label' => 'Webhook 地址',
     'config_webhook_url_description' => '通过「连接 Paymos」自动为沙盒和正式模式注册。',
     'config_button_text_label' => '按钮文字',

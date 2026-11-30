@@ -636,13 +636,20 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
 
     public function hasAnyRefundHistory(): bool
     {
-        $this->ensureSchema();
-        $intentRow = $this->db->fetchOne('SELECT operation_id FROM ' . self::TABLE . ' LIMIT 1');
-        if ($intentRow !== null) {
-            return true;
+        if ($this->db->tableExists(self::TABLE)) {
+            $intentRow = $this->db->fetchOne('SELECT operation_id FROM ' . self::TABLE . ' LIMIT 1');
+            if ($intentRow !== null) {
+                return true;
+            }
         }
-        $extRow = $this->db->fetchOne('SELECT withdrawal_id FROM ' . self::EXTERNAL_TABLE . ' LIMIT 1');
-        return $extRow !== null;
+        if ($this->db->tableExists(self::EXTERNAL_TABLE)) {
+            $extRow = $this->db->fetchOne('SELECT withdrawal_id FROM ' . self::EXTERNAL_TABLE . ' LIMIT 1');
+            if ($extRow !== null) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

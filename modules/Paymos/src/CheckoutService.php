@@ -68,7 +68,16 @@ final class CheckoutService
             throw new \InvalidArgumentException('Invalid FOSSBilling invoice ID.');
         }
 
-        $rawAmount = $invoice['total'] ?? ($invoice['amount'] ?? null);
+        if (isset($invoice['status']) && is_scalar($invoice['status'])) {
+            $invoiceStatus = strtolower(trim((string) $invoice['status']));
+            if ($invoiceStatus !== '' && $invoiceStatus !== 'unpaid') {
+                throw new \InvalidArgumentException('Only unpaid FOSSBilling invoices can be paid via Paymos.');
+            }
+        }
+
+        $rawAmount = (array_key_exists('balance_due', $invoice) && $invoice['balance_due'] !== null && $invoice['balance_due'] !== '')
+            ? $invoice['balance_due']
+            : ($invoice['total'] ?? ($invoice['amount'] ?? null));
         $amount = self::normalizePositiveAmount($rawAmount);
         if ($amount === null) {
             throw new \InvalidArgumentException('Invoice amount must be a positive decimal.');
@@ -84,91 +93,93 @@ final class CheckoutService
         $clientId = self::extractNativeClientId($invoice);
         $lines = isset($invoice['lines']) && is_array($invoice['lines']) ? $invoice['lines'] : [];
 
-        $existing = $this->snapshots->findLatestByPlatformRef((string) $invoiceId);
+        return $this->snapshots->withInvoiceLock($invoiceId, function () use ($invoiceId, $amount, $currency, $clientId, $lines): array {
+            $existing = $this->snapshots->findLatestByPlatformRef((string) $invoiceId);
 
-        if (is_array($existing) && self::isPendingIntent($existing)) {
-            $existing = $this->recoverPendingIntent($existing, $clientId, $lines);
-        }
-
-        if (is_array($existing) && self::isPaidLateNoted($existing)) {
-            $this->blockPaidLate($existing, 'Paymos invoice was paid late and requires manual review.');
-        }
-
-        if (is_array($existing)
-            && $this->snapshotMatches($existing, $amount, $currency)
-            && $this->keepsExistingInvoice($existing)
-        ) {
-            return $existing;
-        }
-
-        if (is_array($existing) && !self::isCreateFailed($existing)) {
-            $this->closeBeforeReplacing($existing);
-        }
-
-        $renewCount = is_array($existing) ? ((int) ($existing['renewal_attempt'] ?? 0) + 1) : 0;
-        for ($collisions = 0; ; $collisions++) {
-            $externalOrderId = self::buildExternalOrderId($invoiceId, $renewCount);
-            $payload = $this->buildCreatePayload(
-                $this->config->projectId(),
-                $amount,
-                $currency,
-                $externalOrderId,
-                $clientId,
-                $lines
-            );
-
-            // Persist crash-safe pending intent BEFORE POST /v1/invoices.
-            $now = $this->now();
-            $intent = [
-                'external_order_id' => $externalOrderId,
-                'paymos_invoice_id' => self::pendingInvoiceId($externalOrderId),
-                'platform_ref' => (string) $invoiceId,
-                'client_id' => $clientId,
-                'amount' => $amount,
-                'invoice_total' => $amount,
-                'currency' => $currency,
-                'environment' => $this->config->environment(),
-                'project_id' => $this->config->projectId(),
-                'payment_url' => '',
-                'status' => self::STATUS_CREATING,
-                'renewal_attempt' => $renewCount,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ];
-            $this->snapshots->save($intent);
-
-            try {
-                $response = $this->client($this->config->environment())->invoices()->create($payload);
-            } catch (ApiException $e) {
-                $this->endIntentIfRejected($intent, $e);
-                throw $e;
+            if (is_array($existing) && self::isPendingIntent($existing)) {
+                $existing = $this->recoverPendingIntent($existing, $clientId, $lines);
             }
 
-            // A new key comes back unpaid. An already final invoice belongs to another installation
-            // (or a lost local row) that used this key: binding it would book its money here.
-            $status = isset($response['status']) && is_scalar($response['status']) ? strtolower(trim((string) $response['status'])) : '';
-            if (!StatusMapper::isFinalStatus($status)) {
-                return $this->bindCreatedInvoice($intent, $response);
+            if (is_array($existing) && self::isPaidLateNoted($existing)) {
+                $this->blockPaidLate($existing, 'Paymos invoice was paid late and requires manual review.');
             }
 
-            $this->snapshots->markCreateFailed($externalOrderId);
-            $foreignInvoiceId = isset($response['invoice_id']) && is_scalar($response['invoice_id']) ? (string) $response['invoice_id'] : '';
-            $this->log('warning', 'Paymos returned an already final invoice for a new external_order_id.', [
-                'invoice_id' => (string) $invoiceId,
-                'external_order_id' => $externalOrderId,
-                'paymos_invoice_id' => $foreignInvoiceId,
-                'status' => $status,
-            ]);
-            if ($collisions + 1 >= self::MAX_FOREIGN_INVOICE_RETRIES) {
-                throw new InvoiceReplacementBlockedException(InvoiceReplacementResult::blocked(
-                    $foreignInvoiceId,
-                    $status,
-                    $status === 'paid' || $status === 'paid_over' ? InvoiceReplacementResult::REASON_PAID : InvoiceReplacementResult::REASON_ENDED_UNPAID,
-                    'Paymos already holds a final invoice for ' . $externalOrderId . '.'
-                ));
+            if (is_array($existing)
+                && $this->snapshotMatches($existing, $amount, $currency)
+                && $this->keepsExistingInvoice($existing)
+            ) {
+                return $existing;
             }
-            $renewCount++;
-        }
+
+            if (is_array($existing) && !self::isCreateFailed($existing)) {
+                $this->closeBeforeReplacing($existing);
+            }
+
+            $renewCount = is_array($existing) ? ((int) ($existing['renewal_attempt'] ?? 0) + 1) : 0;
+            for ($collisions = 0; ; $collisions++) {
+                $externalOrderId = self::buildExternalOrderId($invoiceId, $renewCount);
+                $payload = $this->buildCreatePayload(
+                    $this->config->projectId(),
+                    $amount,
+                    $currency,
+                    $externalOrderId,
+                    $clientId,
+                    $lines
+                );
+
+                // Persist crash-safe pending intent BEFORE POST /v1/invoices.
+                $now = $this->now();
+                $intent = [
+                    'external_order_id' => $externalOrderId,
+                    'paymos_invoice_id' => self::pendingInvoiceId($externalOrderId),
+                    'platform_ref' => (string) $invoiceId,
+                    'client_id' => $clientId,
+                    'amount' => $amount,
+                    'invoice_total' => $amount,
+                    'currency' => $currency,
+                    'environment' => $this->config->environment(),
+                    'project_id' => $this->config->projectId(),
+                    'payment_url' => '',
+                    'status' => self::STATUS_CREATING,
+                    'renewal_attempt' => $renewCount,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+                $this->snapshots->save($intent);
+
+                try {
+                    $response = $this->client($this->config->environment())->invoices()->create($payload);
+                } catch (ApiException $e) {
+                    $this->endIntentIfRejected($intent, $e);
+                    throw $e;
+                }
+
+                // A new key comes back unpaid. An already final invoice belongs to another installation
+                // (or a lost local row) that used this key: binding it would book its money here.
+                $status = isset($response['status']) && is_scalar($response['status']) ? strtolower(trim((string) $response['status'])) : '';
+                if (!StatusMapper::isFinalStatus($status)) {
+                    return $this->bindCreatedInvoice($intent, $response);
+                }
+
+                $this->snapshots->markCreateFailed($externalOrderId);
+                $foreignInvoiceId = isset($response['invoice_id']) && is_scalar($response['invoice_id']) ? (string) $response['invoice_id'] : '';
+                $this->log('warning', 'Paymos returned an already final invoice for a new external_order_id.', [
+                    'invoice_id' => (string) $invoiceId,
+                    'external_order_id' => $externalOrderId,
+                    'paymos_invoice_id' => $foreignInvoiceId,
+                    'status' => $status,
+                ]);
+                if ($collisions + 1 >= self::MAX_FOREIGN_INVOICE_RETRIES) {
+                    throw new InvoiceReplacementBlockedException(InvoiceReplacementResult::blocked(
+                        $foreignInvoiceId,
+                        $status,
+                        $status === 'paid' || $status === 'paid_over' ? InvoiceReplacementResult::REASON_PAID : InvoiceReplacementResult::REASON_ENDED_UNPAID,
+                        'Paymos already holds a final invoice for ' . $externalOrderId . '.'
+                    ));
+                }
+                $renewCount++;
+            }
+        });
     }
 
     /**
@@ -323,9 +334,9 @@ final class CheckoutService
         $escapedUrl = htmlspecialchars($trimmedUrl, ENT_QUOTES, 'UTF-8');
         $escapedLabel = htmlspecialchars($label, ENT_QUOTES, 'UTF-8');
 
-        return '<form method="get" action="' . $escapedUrl . '" class="paymos-checkout-form">'
-            . '<button type="submit" class="btn btn-primary">' . $escapedLabel . '</button>'
-            . '</form>';
+        return '<div class="paymos-checkout-form">'
+            . '<a href="' . $escapedUrl . '" class="btn btn-primary" rel="noopener noreferrer">' . $escapedLabel . '</a>'
+            . '</div>';
     }
 
     public static function failureNotice(\Throwable $e, string $locale = 'en', ?Config $config = null): string
@@ -406,14 +417,33 @@ final class CheckoutService
             ? (int) $response['expires_at']
             : null;
 
+        $externalOrderId = (string) $intent['external_order_id'];
+        // A recovered idempotent create may already be terminal on Paymos before FOSSBilling booked it.
+        $boundStatus = StatusMapper::isFinalStatus($status) ? 'created' : ($status !== '' ? $status : 'created');
+
+        $bound = $this->snapshots->bindCreatedSnapshot(
+            $externalOrderId,
+            $paymosInvoiceId,
+            $paymentUrl,
+            $boundStatus,
+            $expiresAt
+        );
+
+        $fresh = $this->snapshots->findByExternalOrderId($externalOrderId);
+        if (is_array($fresh)) {
+            return $fresh;
+        }
+
+        if (!$bound) {
+            throw new \RuntimeException('Paymos FOSSBilling invoice snapshot was not found after binding.');
+        }
+
         $row = $intent;
         $row['paymos_invoice_id'] = $paymosInvoiceId;
         $row['payment_url'] = $paymentUrl;
         $row['expires_at'] = $expiresAt;
-        // A recovered idempotent create may already be terminal on Paymos before FOSSBilling booked it.
-        $row['status'] = StatusMapper::isFinalStatus($status) ? 'created' : ($status !== '' ? $status : 'created');
+        $row['status'] = $boundStatus;
         $row['updated_at'] = $this->now();
-        $this->snapshots->save($row);
 
         return $row;
     }

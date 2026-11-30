@@ -16,7 +16,7 @@
 - `config.php` içinde boş olmayan bir FOSSBilling kurulum `salt` değeri
 - Paymos panelinde hedef projenin seçili olduğu bir Paymos hesabı
 
-Kurulum sırasında Composer adımı gerekmez: Paymos PHP SDK (`paymos/php-sdk >= 1.11.0`) `modules/Paymos/vendor/` içinde hazır olarak gelir. Yönetici arayüzü ve ödeme ekranı mesajları altı dilde sunulur: İngilizce, Rusça, Almanca, İspanyolca, Türkçe ve Basitleştirilmiş Çince (`zh-Hans`).
+Kurulum sırasında Composer adımı gerekmez: Paymos PHP SDK (`paymos/php-sdk >= 1.12.0`) `modules/Paymos/vendor/` içinde hazır olarak gelir. Yönetici arayüzü ve ödeme ekranı mesajları altı dilde sunulur: İngilizce, Rusça, Almanca, İspanyolca, Türkçe ve Basitleştirilmiş Çince (`zh-Hans`).
 
 ## Kurulum ve bağlantı
 

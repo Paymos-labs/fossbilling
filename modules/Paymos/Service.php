@@ -29,14 +29,14 @@ if (!interface_exists(__NAMESPACE__ . '\\ModuleDiInterface', false)) {
             /** @param mixed $di */
             public function setDi($di): void;
 
-            /** @return mixed */
-            public function getDi();
+            public function getDi(): ?\Pimple\Container;
         }
     }
 }
 
 class Service implements ModuleDiInterface
 {
+    private const DOCTRINE_PAY_GATEWAY_ENTITY = 'Box\\Mod\\Invoice\\Entity\\PayGateway';
     private const REFUND_SYNC_LAST_RUN_KEY = 'refund_sync_last_run';
 
     /** @var mixed */
@@ -60,10 +60,9 @@ class Service implements ModuleDiInterface
         $this->di = $di;
     }
 
-    /** @return mixed */
-    public function getDi()
+    public function getDi(): ?\Pimple\Container
     {
-        return $this->di;
+        return $this->di instanceof \Pimple\Container ? $this->di : null;
     }
 
     public function setDbDriver(DbDriverInterface $dbDriver): void
@@ -120,7 +119,7 @@ class Service implements ModuleDiInterface
     }
 
     /**
-     * Symfony / FOSSBilling 2.0 event subscriber map alongside FOSSBilling 0.7 Box_Event hook.
+     * Symfony / FOSSBilling 2.0 event subscriber map alongside FOSSBilling 0.6/0.7/0.8 Box_Event hook.
      *
      * @return array<string, string>
      */
@@ -128,6 +127,7 @@ class Service implements ModuleDiInterface
     {
         return [
             'onAfterAdminCronRun' => 'onAfterAdminCronRun',
+            'Box\\Mod\\Cron\\Event\\AfterAdminCronRunEvent' => 'onCronRun',
             'FOSSBilling\\Core\\Event\\AfterAdminCronRunEvent' => 'handleAfterAdminCronRun',
         ];
     }
@@ -149,27 +149,49 @@ class Service implements ModuleDiInterface
     {
         $driver = $this->resolveDbDriver();
         $refundStore = new RefundIntentStore($driver, $this->clock);
-        if ($driver->tableExists(RefundIntentStore::TABLE) && $refundStore->hasAnyRefundHistory()) {
-            throw new \RuntimeException('Paymos cannot be uninstalled while refund history remains.');
+        $hasRefundTables = $driver->tableExists(RefundIntentStore::TABLE)
+            || $driver->tableExists(RefundIntentStore::EXTERNAL_TABLE);
+        if ($hasRefundTables && $refundStore->hasAnyRefundHistory()) {
+            $message = 'Paymos cannot be uninstalled while refund history remains.';
+            foreach ([
+                '\\FOSSBilling\\InformationException',
+                '\\FOSSBilling\\Core\\Exception\\InformationException',
+                '\\Box_Exception',
+            ] as $exceptionClass) {
+                if (class_exists($exceptionClass)) {
+                    throw new $exceptionClass($message);
+                }
+            }
+            throw new \RuntimeException($message);
+        }
+
+        if (!$driver->inTransaction()) {
+            $tables = [
+                RefundIntentStore::EXTERNAL_TABLE,
+                RefundIntentStore::TABLE,
+                SnapshotStore::TABLE,
+                PdoEventStore::TABLE,
+                CredentialStore::TABLE,
+            ];
+            foreach ($tables as $table) {
+                if ($driver->tableExists($table)) {
+                    $driver->exec('DROP TABLE IF EXISTS ' . $table);
+                }
+            }
+        } elseif ($driver->tableExists(CredentialStore::TABLE)) {
+            $driver->execute('DELETE FROM ' . CredentialStore::TABLE);
         }
 
         return true;
     }
 
     /**
-     * FOSSBilling 0.7 (`Box_Event`) & 2.0 (`AfterAdminCronRunEvent`) cron listener.
-     *
-     * @param mixed $event
+     * FOSSBilling 0.6/0.7/0.8 (`Box_Event`) cron hook listener.
+     * Parameter MUST be typed `\Box_Event` so Hook\Service::canBeConnected() connects it.
      */
-    public static function onAfterAdminCronRun($event): void
+    public static function onAfterAdminCronRun(\Box_Event $event): void
     {
-        $di = null;
-        if (is_object($event) && method_exists($event, 'getDi')) {
-            $di = $event->getDi();
-        } elseif (is_array($event) && isset($event['di'])) {
-            $di = $event['di'];
-        }
-
+        $di = method_exists($event, 'getDi') ? $event->getDi() : null;
         if ($di === null) {
             return;
         }
@@ -177,6 +199,15 @@ class Service implements ModuleDiInterface
         $service = new self();
         $service->setDi($di);
         $service->handleAfterAdminCronRun($event);
+    }
+
+    /**
+     * FOSSBilling 2.0/main Symfony EventDispatcher listener for AfterAdminCronRunEvent.
+     */
+    #[\Symfony\Component\EventDispatcher\Attribute\AsEventListener]
+    public function onCronRun(\Box\Mod\Cron\Event\AfterAdminCronRunEvent $event): void
+    {
+        $this->handleAfterAdminCronRun($event);
     }
 
     /**
@@ -288,17 +319,74 @@ class Service implements ModuleDiInterface
      */
     public static function readGatewaySettings($di): array
     {
+        $raw = null;
+
         $db = self::readDiKey($di, 'db');
-        if (!is_object($db) || !method_exists($db, 'findOne')) {
-            return [];
+        if (is_object($db) && method_exists($db, 'findOne')) {
+            try {
+                $gateway = $db->findOne('PayGateway', 'gateway = :gw', [':gw' => 'Paymos']);
+                if (is_object($gateway) && isset($gateway->config)) {
+                    $raw = $gateway->config;
+                }
+            } catch (\Throwable $e) {
+                $raw = null;
+            }
         }
 
-        try {
-            $gateway = $db->findOne('PayGateway', 'gateway = :gw', [':gw' => 'Paymos']);
-        } catch (\Throwable $e) {
-            return [];
+        if ($raw === null) {
+            $em = self::readDiKey($di, 'em');
+            if (is_object($em)) {
+                if (method_exists($em, 'getRepository') && class_exists(self::DOCTRINE_PAY_GATEWAY_ENTITY)) {
+                    try {
+                        $repo = $em->getRepository(self::DOCTRINE_PAY_GATEWAY_ENTITY);
+                        if (is_object($repo) && method_exists($repo, 'findOneBy')) {
+                            $gateway = $repo->findOneBy(['gateway' => 'Paymos']);
+                            if (is_object($gateway)) {
+                                if (method_exists($gateway, 'getConfig')) {
+                                    $raw = $gateway->getConfig();
+                                } elseif (isset($gateway->config)) {
+                                    $raw = $gateway->config;
+                                }
+                            }
+                        }
+                    } catch (\Throwable $e) {
+                        $raw = null;
+                    }
+                }
+                if ($raw === null && method_exists($em, 'getConnection')) {
+                    try {
+                        $conn = $em->getConnection();
+                        if (is_object($conn) && method_exists($conn, 'fetchOne')) {
+                            $fetched = $conn->fetchOne('SELECT config FROM pay_gateway WHERE gateway = ? LIMIT 1', ['Paymos']);
+                            if ($fetched !== false && $fetched !== null) {
+                                $raw = $fetched;
+                            }
+                        } elseif (is_object($conn) && method_exists($conn, 'executeQuery')) {
+                            $result = $conn->executeQuery('SELECT config FROM pay_gateway WHERE gateway = ? LIMIT 1', ['Paymos']);
+                            if (is_object($result) && method_exists($result, 'fetchOne')) {
+                                $fetched = $result->fetchOne();
+                                if ($fetched !== false && $fetched !== null) {
+                                    $raw = $fetched;
+                                }
+                            }
+                        } elseif ($conn instanceof \PDO || (is_object($conn) && method_exists($conn, 'getNativeConnection'))) {
+                            $pdo = $conn instanceof \PDO ? $conn : $conn->getNativeConnection();
+                            if ($pdo instanceof \PDO) {
+                                $stmt = $pdo->prepare('SELECT config FROM pay_gateway WHERE gateway = ? LIMIT 1');
+                                $stmt->execute(['Paymos']);
+                                $fetched = $stmt->fetchColumn();
+                                if ($fetched !== false && $fetched !== null) {
+                                    $raw = $fetched;
+                                }
+                            }
+                        }
+                    } catch (\Throwable $e) {
+                        $raw = null;
+                    }
+                }
+            }
         }
-        $raw = is_object($gateway) && isset($gateway->config) ? $gateway->config : null;
+
         $config = is_string($raw) ? json_decode($raw, true) : (is_array($raw) ? $raw : null);
         if (!is_array($config)) {
             return [];
@@ -339,18 +427,20 @@ class Service implements ModuleDiInterface
                     }
                 }
             } catch (\Throwable $e) {
-                // Fall through to FOSSBilling 0.8+ Config::getProperty() / SYSTEM_URL.
+                // Fall through to FOSSBilling 0.8+/2.0 Config::getProperty() / SYSTEM_URL.
             }
         }
 
-        if (class_exists('\\FOSSBilling\\Config') && method_exists('\\FOSSBilling\\Config', 'getProperty')) {
-            try {
-                $configured = \FOSSBilling\Config::getProperty('url', '');
-                if (is_scalar($configured) && trim((string) $configured) !== '') {
-                    return rtrim(trim((string) $configured), '/');
+        foreach (['\\FOSSBilling\\Core\\System\\Config', '\\FOSSBilling\\Config'] as $configClass) {
+            if (class_exists($configClass) && method_exists($configClass, 'getProperty')) {
+                try {
+                    $configured = $configClass::getProperty('url', '');
+                    if (is_scalar($configured) && trim((string) $configured) !== '') {
+                        return rtrim(trim((string) $configured), '/');
+                    }
+                } catch (\Throwable $e) {
+                    // Fall through to next Config class / SYSTEM_URL.
                 }
-            } catch (\Throwable $e) {
-                // Fall through to SYSTEM_URL.
             }
         }
 

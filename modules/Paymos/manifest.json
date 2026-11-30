@@ -1,5 +1,4 @@
 {
-  "$schema": "https://schemas.fossbilling.net/manifest/v1.json",
   "id": "paymos",
   "type": "mod",
   "name": "Paymos Stablecoin Payments",
@@ -9,7 +8,7 @@
   "author": "Paymos Labs",
   "author_url": "https://paymos.io",
   "license": "MIT",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "minimum_php_version": "8.1.0",
   "requires": {
     "fossbilling": ">=0.7.0 <1.0 || ^2.0",

@@ -26,6 +26,7 @@ return [
     'config_connection_label' => 'Verbindung',
     'config_connection_connected' => 'Verbunden — Zugangsdaten sind in dieser FOSSBilling-Installation verschlüsselt gespeichert',
     'config_connection_disconnected' => 'Nicht verbunden — klicken Sie auf „Paymos verbinden“ und bestätigen Sie diese Installation',
+    'config_decryption_error' => 'Die gespeicherten Paymos-Zugangsdaten konnten nicht entschlüsselt werden. Prüfen Sie den Salt in config.php oder verbinden Sie Paymos erneut.',
     'config_webhook_url_label' => 'Webhook-URL',
     'config_webhook_url_description' => 'Wird über „Paymos verbinden“ automatisch für Sandbox und Live registriert.',
     'config_button_text_label' => 'Buttontext',

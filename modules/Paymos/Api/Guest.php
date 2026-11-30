@@ -19,7 +19,9 @@ use PaymosFossBilling\SnapshotStore;
 use Paymos\Webhook\WebhookEvent;
 
 if (!class_exists(__NAMESPACE__ . '\\GuestApiBase', false)) {
-    if (class_exists('\\FOSSBilling\\Api\\AbstractApi')) {
+    if (class_exists('\\FOSSBilling\\Core\\Api\\AbstractApi')) {
+        class_alias('\\FOSSBilling\\Core\\Api\\AbstractApi', __NAMESPACE__ . '\\GuestApiBase');
+    } elseif (class_exists('\\FOSSBilling\\Api\\AbstractApi')) {
         class_alias('\\FOSSBilling\\Api\\AbstractApi', __NAMESPACE__ . '\\GuestApiBase');
     } elseif (class_exists('\\Api_Abstract')) {
         class_alias('\\Api_Abstract', __NAMESPACE__ . '\\GuestApiBase');
@@ -154,10 +156,21 @@ class Guest extends GuestApiBase
      * Fixed Paymos webhook receiver mounted at /index.php?_url=/api/guest/paymos/webhook.
      *
      * @param array<string, mixed> $data
-     * @return array<string, mixed>
+     * @return array<string, mixed>|\Symfony\Component\HttpFoundation\JsonResponse
      */
-    public function webhook(array $data = []): array
+    public function webhook(array $data = [])
     {
+        $method = $this->readRequestMethod();
+        if ($method !== '' && strtoupper($method) !== 'POST') {
+            $body = [
+                'ok' => false,
+                'status' => 'method_not_allowed',
+                'message' => 'Method not allowed.',
+                'duplicate' => false,
+            ];
+            return $this->respond(405, $body);
+        }
+
         $rawBody = $this->readRawBody($data);
         $signatureHeader = $this->readSignatureHeader($data);
         $now = $this->clock !== null ? (int) ($this->clock)() : null;
@@ -166,10 +179,11 @@ class Guest extends GuestApiBase
             $processor = $this->resolveProcessor();
             $result = $processor->handle($rawBody, $signatureHeader, $now);
         } catch (\Throwable $e) {
+            $this->logUnexpectedError($e);
             $result = [
                 'http_status' => 500,
-                'status' => 'configuration_error',
-                'message' => Config::redactStatic($e->getMessage()),
+                'status' => 'internal_error',
+                'message' => 'Webhook processing error.',
                 'duplicate' => false,
             ];
         }
@@ -185,9 +199,23 @@ class Guest extends GuestApiBase
             'duplicate' => (bool) ($result['duplicate'] ?? false),
         ];
 
-        $this->emitResponse($statusCode, $body);
+        return $this->respond($statusCode, $body);
+    }
 
-        return array_merge($body, ['http_status' => $statusCode]);
+    private function readRequestMethod(): string
+    {
+        if ($this->serverProvider !== null) {
+            $headers = ($this->serverProvider)();
+            if (is_array($headers) && isset($headers['REQUEST_METHOD']) && is_scalar($headers['REQUEST_METHOD'])) {
+                return trim((string) $headers['REQUEST_METHOD']);
+            }
+        }
+
+        if (isset($_SERVER['REQUEST_METHOD']) && is_scalar($_SERVER['REQUEST_METHOD'])) {
+            return trim((string) $_SERVER['REQUEST_METHOD']);
+        }
+
+        return '';
     }
 
     /**
@@ -199,13 +227,19 @@ class Guest extends GuestApiBase
             return (string) ($this->rawBodyProvider)();
         }
 
-        $fromData = CallbackProcessor::extractRawBody($data);
-        if ($fromData !== '') {
-            return $fromData;
+        $input = @file_get_contents('php://input');
+        if (is_string($input) && $input !== '') {
+            return $input;
         }
 
-        $input = @file_get_contents('php://input');
-        return is_string($input) ? $input : '';
+        if (PHP_SAPI === 'cli') {
+            $fromData = CallbackProcessor::extractRawBody($data);
+            if ($fromData !== '') {
+                return $fromData;
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -223,13 +257,6 @@ class Guest extends GuestApiBase
             }
         }
 
-        if (isset($data['server']) && is_array($data['server'])) {
-            $sig = CallbackProcessor::extractSignatureHeader($data['server']);
-            if ($sig !== '') {
-                return $sig;
-            }
-        }
-
         if (function_exists('getallheaders')) {
             $all = @getallheaders();
             if (is_array($all)) {
@@ -241,7 +268,17 @@ class Guest extends GuestApiBase
         }
 
         if (isset($_SERVER) && is_array($_SERVER)) {
-            return CallbackProcessor::extractSignatureHeader($_SERVER);
+            $sig = CallbackProcessor::extractSignatureHeader($_SERVER);
+            if ($sig !== '') {
+                return $sig;
+            }
+        }
+
+        if (PHP_SAPI === 'cli' && isset($data['server']) && is_array($data['server'])) {
+            $sig = CallbackProcessor::extractSignatureHeader($data['server']);
+            if ($sig !== '') {
+                return $sig;
+            }
         }
 
         return '';
@@ -304,18 +341,39 @@ class Guest extends GuestApiBase
 
     /**
      * @param array<string, mixed> $body
+     * @return array<string, mixed>|\Symfony\Component\HttpFoundation\JsonResponse
      */
-    private function emitResponse(int $statusCode, array $body): void
+    private function respond(int $statusCode, array $body)
     {
         if ($this->responseEmitter !== null) {
             ($this->responseEmitter)($statusCode, $body);
-            return;
+            return array_merge($body, ['http_status' => $statusCode]);
+        }
+
+        $headers = ['Cache-Control' => 'no-store'];
+        if ($statusCode === 405) {
+            $headers['Allow'] = 'POST';
+        }
+
+        if (class_exists('\\Symfony\\Component\\HttpFoundation\\JsonResponse')) {
+            $response = new \Symfony\Component\HttpFoundation\JsonResponse($body, $statusCode, $headers);
+            if (PHP_SAPI !== 'cli' && !class_exists('\\FOSSBilling\\Core\\Api\\AbstractApi')) {
+                $response->send();
+                if ($this->terminateOnDefaultEmit) {
+                    exit;
+                }
+            }
+
+            return $response;
         }
 
         if (!headers_sent()) {
             http_response_code($statusCode);
             header('Content-Type: application/json; charset=utf-8');
             header('Cache-Control: no-store');
+            if ($statusCode === 405) {
+                header('Allow: POST');
+            }
         }
 
         echo json_encode($body, JSON_UNESCAPED_SLASHES);
@@ -326,6 +384,35 @@ class Guest extends GuestApiBase
 
         if ($this->terminateOnDefaultEmit && PHP_SAPI !== 'cli') {
             exit;
+        }
+
+        return array_merge($body, ['http_status' => $statusCode]);
+    }
+
+    private function logUnexpectedError(\Throwable $e): void
+    {
+        $safe = Config::redactStatic($e->getMessage());
+        $logger = null;
+        if (is_array($this->di)) {
+            $logger = $this->di['logger'] ?? null;
+        } elseif ($this->di instanceof \ArrayAccess) {
+            try {
+                $logger = $this->di->offsetExists('logger') ? $this->di['logger'] : null;
+            } catch (\Throwable $ignore) {
+                $logger = null;
+            }
+        } elseif (is_object($this->di) && method_exists($this->di, 'has') && method_exists($this->di, 'get')) {
+            try {
+                $logger = $this->di->has('logger') ? $this->di->get('logger') : null;
+            } catch (\Throwable $ignore) {
+                $logger = null;
+            }
+        }
+
+        if (is_object($logger) && method_exists($logger, 'err')) {
+            $logger->err('[Paymos][webhook] ' . $safe);
+        } elseif (is_object($logger) && method_exists($logger, 'info')) {
+            $logger->info('[Paymos][webhook][ERROR] ' . $safe);
         }
     }
 }

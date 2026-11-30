@@ -16,7 +16,7 @@ Módulo oficial de FOSSBilling y adaptador de pasarela de pago (`modules/Paymos/
 - Un valor `salt` no vacío en el `config.php` de FOSSBilling
 - Una cuenta de Paymos con el proyecto destino seleccionado en el panel de Paymos
 
-No requiere Composer durante la instalación: el SDK de PHP de Paymos (`paymos/php-sdk >= 1.11.0`) viene empaquetado en `modules/Paymos/vendor/`. La interfaz de administración y los mensajes de pago incluyen seis idiomas: inglés, ruso, alemán, español, turco y chino simplificado (`zh-Hans`).
+No requiere Composer durante la instalación: el SDK de PHP de Paymos (`paymos/php-sdk >= 1.12.0`) viene empaquetado en `modules/Paymos/vendor/`. La interfaz de administración y los mensajes de pago incluyen seis idiomas: inglés, ruso, alemán, español, turco y chino simplificado (`zh-Hans`).
 
 ## Instalación y conexión
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PaymosFossBilling;
 
 use Paymos\Client;
+use Paymos\Exception\ApiException;
 use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
@@ -217,11 +218,36 @@ final class CallbackProcessor
                 'message' => $this->config->redact($e->getMessage()),
                 'duplicate' => false,
             ];
+        } catch (ApiException $e) {
+            $this->releaseEvent($rememberedEventId);
+            $code = $e->statusCode();
+            if ($code === 429 || $code >= 500 || $code === 408 || $code === 0) {
+                $this->log('warning', 'Transient upstream Paymos API error during webhook: ' . $e->getMessage());
+                return [
+                    'http_status' => 503,
+                    'status' => 'upstream_unavailable',
+                    'message' => 'Upstream Paymos API temporarily unavailable.',
+                    'duplicate' => false,
+                ];
+            }
+            $this->log('error', 'Paymos API error during webhook: ' . $e->getMessage());
+            return [
+                'http_status' => 502,
+                'status' => 'upstream_error',
+                'message' => 'Upstream Paymos API error.',
+                'duplicate' => false,
+            ];
         } catch (\RuntimeException $e) {
             $this->releaseEvent($rememberedEventId);
             $msg = $e->getMessage();
-            if ($msg === 'refund_unbound_review' || $msg === 'refund_payment_busy') {
-                $this->log('warning', 'Retryable refund webhook state: ' . $msg);
+            if (in_array($msg, [
+                'refund_unbound_review',
+                'refund_payment_busy',
+                'refund_store_write_conflict',
+                'refund_payment_lock_lost',
+                'paymos_invoice_busy',
+            ], true)) {
+                $this->log('warning', 'Retryable webhook conflict/lock state: ' . $msg);
                 return [
                     'http_status' => 409,
                     'status' => 'retry_required',
@@ -235,6 +261,15 @@ final class CallbackProcessor
                     'http_status' => 400,
                     'status' => 'manual_review',
                     'message' => $this->config->redact($msg),
+                    'duplicate' => false,
+                ];
+            }
+            if (self::isTransientRuntimeMessage($msg)) {
+                $this->log('warning', 'Transient runtime error during webhook: ' . $msg);
+                return [
+                    'http_status' => 503,
+                    'status' => 'temporary_error',
+                    'message' => 'Temporary error while processing webhook.',
                     'duplicate' => false,
                 ];
             }
@@ -445,11 +480,12 @@ final class CallbackProcessor
             'funds_credited' => $credit['state'] === SnapshotStore::FUNDS_CREDITED,
             'funds_credit_tx_record' => $credit['tx_record'],
             'funds_credit_rel_id' => $credit['rel_id'],
-            'before_funds_credit' => function (string $transactionRecordId = '', string $relId = '') use ($externalOrderId): void {
-                $this->snapshotStore->recordFundsCredit($externalOrderId, SnapshotStore::FUNDS_CREDIT_PENDING, $transactionRecordId, $relId);
+            'funds_credit_rel_type' => $credit['rel_type'],
+            'before_funds_credit' => function (string $transactionRecordId = '', string $relId = '', string $relType = '') use ($externalOrderId): void {
+                $this->snapshotStore->recordFundsCredit($externalOrderId, SnapshotStore::FUNDS_CREDIT_PENDING, $transactionRecordId, $relId, $relType);
             },
-            'after_funds_credit' => function (string $transactionRecordId = '', string $relId = '') use ($externalOrderId): void {
-                $this->snapshotStore->recordFundsCredit($externalOrderId, SnapshotStore::FUNDS_CREDITED, $transactionRecordId, $relId);
+            'after_funds_credit' => function (string $transactionRecordId = '', string $relId = '', string $relType = '') use ($externalOrderId): void {
+                $this->snapshotStore->recordFundsCredit($externalOrderId, SnapshotStore::FUNDS_CREDITED, $transactionRecordId, $relId, $relType);
             },
             'reset_funds_credit' => function () use ($externalOrderId): void {
                 $this->snapshotStore->recordFundsCredit($externalOrderId, '');
@@ -665,7 +701,10 @@ final class CallbackProcessor
                     $raw = $apiAdmin->invoice_get(['id' => $invoiceId]);
                     if (is_array($raw)) {
                         $status = isset($raw['status']) && is_scalar($raw['status']) ? strtolower(trim((string) $raw['status'])) : '';
-                        $amount = isset($raw['total']) && is_scalar($raw['total']) ? (string) $raw['total'] : '';
+                        $total = isset($raw['total']) && is_scalar($raw['total']) ? (string) $raw['total'] : '';
+                        $amount = ($status !== 'paid' && isset($raw['balance_due']) && is_scalar($raw['balance_due']) && trim((string) $raw['balance_due']) !== '')
+                            ? (string) $raw['balance_due']
+                            : $total;
                         $currency = isset($raw['currency']) && is_scalar($raw['currency']) ? (string) $raw['currency'] : '';
                         $clientId = null;
                         if (isset($raw['client']) && is_array($raw['client']) && isset($raw['client']['id']) && is_numeric($raw['client']['id'])) {
@@ -677,6 +716,7 @@ final class CallbackProcessor
                         return [
                             'id' => $invoiceId,
                             'amount' => $amount,
+                            'total' => $total !== '' ? $total : $amount,
                             'currency' => $currency,
                             'paid' => $status === 'paid',
                             'status' => $status,
@@ -690,10 +730,8 @@ final class CallbackProcessor
             }
 
             if (is_object($doctrineInvoice)) {
-                $amount = self::extractEntityInvoiceAmount($di, $doctrineInvoice);
-                $status = method_exists($doctrineInvoice, 'getStatus')
-                    ? strtolower(trim((string) $doctrineInvoice->getStatus()))
-                    : (isset($doctrineInvoice->status) ? strtolower(trim((string) $doctrineInvoice->status)) : '');
+                $status = self::invoiceModelStatus($doctrineInvoice) ?? '';
+                $amount = self::extractEntityInvoiceAmount($di, $doctrineInvoice, $status);
                 $currency = method_exists($doctrineInvoice, 'getCurrency')
                     ? (string) $doctrineInvoice->getCurrency()
                     : (isset($doctrineInvoice->currency) ? (string) $doctrineInvoice->currency : '');
@@ -718,8 +756,8 @@ final class CallbackProcessor
                     return null;
                 }
                 if (is_object($model)) {
-                    $amount = self::extractEntityInvoiceAmount($di, $model);
-                    $status = isset($model->status) ? strtolower(trim((string) $model->status)) : '';
+                    $status = self::invoiceModelStatus($model) ?? '';
+                    $amount = self::extractEntityInvoiceAmount($di, $model, $status);
                     $currency = isset($model->currency) ? (string) $model->currency : '';
                     $clientId = isset($model->client_id) && is_numeric($model->client_id) ? (int) $model->client_id : null;
 
@@ -759,6 +797,9 @@ final class CallbackProcessor
             $alreadyCredited = $creditState === SnapshotStore::FUNDS_CREDITED;
             $storedTxRecord = isset($payment['funds_credit_tx_record']) && is_scalar($payment['funds_credit_tx_record']) ? (string) $payment['funds_credit_tx_record'] : '';
             $storedRelId = isset($payment['funds_credit_rel_id']) && is_scalar($payment['funds_credit_rel_id']) ? (string) $payment['funds_credit_rel_id'] : '';
+            $storedRelType = isset($payment['funds_credit_rel_type']) && is_string($payment['funds_credit_rel_type']) && trim($payment['funds_credit_rel_type']) !== ''
+                ? trim($payment['funds_credit_rel_type'])
+                : ($storedTxRecord !== '' ? 'transaction' : (str_starts_with($storedRelId, 'pm_') ? 'Paymos' : 'transaction'));
             $beforeCredit = isset($payment['before_funds_credit']) && is_callable($payment['before_funds_credit']) ? $payment['before_funds_credit'] : null;
             $afterCredit = isset($payment['after_funds_credit']) && is_callable($payment['after_funds_credit']) ? $payment['after_funds_credit'] : null;
             $resetCredit = isset($payment['reset_funds_credit']) && is_callable($payment['reset_funds_credit']) ? $payment['reset_funds_credit'] : null;
@@ -780,7 +821,7 @@ final class CallbackProcessor
                 if ($creditState === SnapshotStore::FUNDS_CREDIT_PENDING) {
                     // An earlier attempt stopped inside addFunds. The client_balance row it would
                     // have written decides: there -> finish without crediting, absent -> credit now.
-                    $onBalance = self::balanceHasCredit($db, $clientModel, $storedRelId);
+                    $onBalance = self::balanceHasCredit($di, $clientModel, $storedRelId, $storedRelType);
                     if ($onBalance === null) {
                         throw new \RuntimeException(
                             'manual_review: Paymos payment ' . (string) $payment['paymos_invoice_id']
@@ -789,7 +830,7 @@ final class CallbackProcessor
                     }
                     if ($onBalance) {
                         if ($afterCredit !== null) {
-                            $afterCredit($storedTxRecord, $storedRelId);
+                            $afterCredit($storedTxRecord, $storedRelId, $storedRelType);
                         }
                         $alreadyCredited = true;
                     }
@@ -802,31 +843,33 @@ final class CallbackProcessor
                         ? (string) $transactionRecordId
                         : ($storedTxRecord !== '' ? $storedTxRecord : self::createTransactionRecord($di, $invoiceModel, $payment, $txUpdateFields, $now));
 
-                    $relId = self::formatClientBalanceRelId($effectiveTxId, $payment, $txHash);
+                    $ref = self::formatClientBalanceRef($effectiveTxId, $payment, $txHash);
+                    $relType = $ref['type'];
+                    $relId = $ref['rel_id'];
                     $txData = [
-                        'type' => 'transaction',
+                        'type' => $relType,
                         'rel_id' => $relId,
                         'txn_id' => $txHash,
                     ];
 
                     if ($beforeCredit !== null) {
-                        $beforeCredit($effectiveTxId, $relId);
+                        $beforeCredit($effectiveTxId, $relId, $relType);
                     }
                     try {
                         $clientService->addFunds($clientModel, (string) $payment['amount'], $description, $txData);
                     } catch (\Throwable $e) {
                         // FOSSBilling validates before it writes (e.g. no client currency): if nothing
                         // reached the balance the mark is cleared and the next delivery credits normally.
-                        $onBalance = self::balanceHasCredit($db, $clientModel, $relId);
+                        $onBalance = self::balanceHasCredit($di, $clientModel, $relId, $relType);
                         if ($onBalance === false && $resetCredit !== null) {
                             $resetCredit();
                         } elseif ($onBalance === true && $afterCredit !== null) {
-                            $afterCredit($effectiveTxId, $relId);
+                            $afterCredit($effectiveTxId, $relId, $relType);
                         }
                         throw $e;
                     }
                     if ($afterCredit !== null) {
-                        $afterCredit($effectiveTxId, $relId);
+                        $afterCredit($effectiveTxId, $relId, $relType);
                     }
                 }
 
@@ -839,18 +882,17 @@ final class CallbackProcessor
                     );
                 }
 
-                self::updateTransactionRecord($di, $apiAdmin, $effectiveTxId !== '' ? $effectiveTxId : $transactionRecordId, $txUpdateFields, $now);
+                self::updateTransactionRecord($di, $apiAdmin, $effectiveTxId !== '' ? $effectiveTxId : $transactionRecordId, $txUpdateFields, $now, $invoiceModel);
                 return;
             }
 
             if (is_object($apiAdmin)) {
-                $relId = self::formatClientBalanceRelId(
-                    ($transactionRecordId !== null && $transactionRecordId !== '') ? (string) $transactionRecordId : '',
-                    $payment,
-                    $txHash
-                );
+                $txRecordStr = ($transactionRecordId !== null && $transactionRecordId !== '') ? (string) $transactionRecordId : '';
+                $ref = self::formatClientBalanceRef($txRecordStr, $payment, $txHash);
+                $relType = $ref['type'];
+                $relId = $ref['rel_id'];
                 $txData = [
-                    'type' => 'transaction',
+                    'type' => $relType,
                     'rel_id' => $relId,
                     'txn_id' => $txHash,
                 ];
@@ -865,21 +907,21 @@ final class CallbackProcessor
                 $canAddFunds = method_exists($apiAdmin, 'client_balance_add_funds') || method_exists($apiAdmin, '__call');
                 if (!$alreadyCredited && ($canAddFunds || method_exists($apiAdmin, 'addFunds'))) {
                     if ($beforeCredit !== null) {
-                        $beforeCredit(($transactionRecordId !== null && $transactionRecordId !== '') ? (string) $transactionRecordId : '', $relId);
+                        $beforeCredit($txRecordStr, $relId, $relType);
                     }
                     if ($canAddFunds) {
                         $apiAdmin->client_balance_add_funds([
                             'id' => $payment['client_id'],
                             'amount' => (string) $payment['amount'],
                             'description' => $description,
-                            'type' => 'Paymos',
+                            'type' => $relType,
                             'rel_id' => $relId,
                         ]);
                     } else {
                         $apiAdmin->addFunds($payment['client_id'], (string) $payment['amount'], $description, $txData);
                     }
                     if ($afterCredit !== null) {
-                        $afterCredit(($transactionRecordId !== null && $transactionRecordId !== '') ? (string) $transactionRecordId : '');
+                        $afterCredit($txRecordStr, $relId, $relType);
                     }
                     $credited = true;
                 }
@@ -1048,26 +1090,58 @@ final class CallbackProcessor
     }
 
     /**
+     * Format a collision-free `(type, rel_id)` pair guaranteed to fit FOSSBilling's VARCHAR(20)
+     * `client_balance.rel_id` column. Uses `type = 'transaction'` ONLY with a real Transaction ID;
+     * otherwise scopes under `type = 'Paymos'` with a deterministic hash so it NEVER collides
+     * with unrelated `type = 'transaction'` rows whose ID happens to equal the invoice ID.
+     *
+     * @param array<string, mixed> $payment
+     * @return array{type: string, rel_id: string}
+     */
+    public static function formatClientBalanceRef(string $transactionRecordId, array $payment, string $txHash): array
+    {
+        $candidate = trim($transactionRecordId);
+        if ($candidate !== '') {
+            return [
+                'type' => 'transaction',
+                'rel_id' => substr($candidate, 0, 20),
+            ];
+        }
+
+        $scope = '';
+        foreach (['external_order_id', 'paymos_invoice_id'] as $key) {
+            if (isset($payment[$key]) && is_scalar($payment[$key]) && trim((string) $payment[$key]) !== '') {
+                $scope = trim((string) $payment[$key]);
+                break;
+            }
+        }
+        if ($scope === '') {
+            $scope = trim($txHash);
+        }
+        if ($scope === '' && isset($payment['invoice_id']) && is_scalar($payment['invoice_id'])) {
+            $scope = 'inv_' . trim((string) $payment['invoice_id']);
+        }
+
+        return [
+            'type' => 'Paymos',
+            'rel_id' => substr('pm_' . hash('sha256', $scope), 0, 20),
+        ];
+    }
+
+    /**
      * Format a client_balance.rel_id value guaranteed to fit FOSSBilling's VARCHAR(20) column.
      *
      * @param array<string, mixed> $payment
      */
     public static function formatClientBalanceRelId(string $transactionRecordId, array $payment, string $txHash): string
     {
-        $candidate = trim($transactionRecordId);
-        if ($candidate === '' && isset($payment['invoice_id']) && is_scalar($payment['invoice_id'])) {
-            $candidate = trim((string) $payment['invoice_id']);
-        }
-        if ($candidate === '') {
-            $candidate = trim($txHash);
-        }
-
-        return substr($candidate, 0, 20);
+        return self::formatClientBalanceRef($transactionRecordId, $payment, $txHash)['rel_id'];
     }
 
     /**
-     * Create a native FOSSBilling Transaction record when settlement arrives via the fixed
-     * /api/guest/paymos/webhook endpoint (where ipn.php has not pre-created a row).
+     * Create a native FOSSBilling Transaction record (Doctrine 2.0 or RedBean 0.7/0.8) when
+     * settlement arrives via the fixed /api/guest/paymos/webhook endpoint (where ipn.php has
+     * not pre-created a row).
      *
      * @param mixed $di
      * @param array<string, mixed> $payment
@@ -1075,7 +1149,58 @@ final class CallbackProcessor
      */
     private static function createTransactionRecord($di, object $invoiceModel, array $payment, array $fields, int $now): string
     {
+        $em = self::readDiKey($di, 'em');
         $db = self::readDiKey($di, 'db');
+        $ip = isset($_SERVER['REMOTE_ADDR']) && is_scalar($_SERVER['REMOTE_ADDR'])
+            ? substr((string) $_SERVER['REMOTE_ADDR'], 0, 45)
+            : null;
+
+        $useDoctrine = is_object($em)
+            && method_exists($em, 'persist')
+            && method_exists($em, 'flush')
+            && class_exists(self::DOCTRINE_TRANSACTION_ENTITY)
+            && (is_a($invoiceModel, self::DOCTRINE_INVOICE_ENTITY) || !is_object($db) || !method_exists($db, 'dispense'));
+
+        if ($useDoctrine) {
+            try {
+                $txClass = self::DOCTRINE_TRANSACTION_ENTITY;
+                $tx = new $txClass();
+                $createFields = [
+                    'invoice_id' => (int) ($fields['invoice_id'] ?? ($payment['invoice_id'] ?? 0)),
+                    'txn_id' => (string) ($fields['txn_id'] ?? ($payment['transaction_id'] ?? '')),
+                    'txn_status' => (string) ($fields['txn_status'] ?? ($payment['status'] ?? 'paid')),
+                    'status' => 'received',
+                    'type' => 'payment',
+                    'amount' => (string) ($fields['amount'] ?? ($payment['amount'] ?? '0')),
+                    'currency' => (string) ($fields['currency'] ?? ($payment['currency'] ?? '')),
+                    'validate_ipn' => true,
+                    'ip' => $ip,
+                    'created_at' => $now,
+                ];
+                self::applyDoctrineTransactionFields($tx, $createFields, $now, $invoiceModel);
+
+                $gatewayObj = method_exists($invoiceModel, 'getGateway') ? $invoiceModel->getGateway() : null;
+                if (is_object($gatewayObj) && method_exists($tx, 'setGateway') && self::acceptsFirstArgument(new \ReflectionMethod($tx, 'setGateway'), $gatewayObj)) {
+                    $tx->setGateway($gatewayObj);
+                } elseif (method_exists($tx, 'setGatewayId')) {
+                    $gwId = self::resolveGatewayId($di, $invoiceModel);
+                    if ($gwId !== null && $gwId > 0) {
+                        $tx->setGatewayId($gwId);
+                    }
+                }
+
+                $em->persist($tx);
+                $em->flush();
+
+                $id = method_exists($tx, 'getId') ? $tx->getId() : ($tx->id ?? null);
+                if (is_numeric($id) && (int) $id > 0) {
+                    return (string) (int) $id;
+                }
+            } catch (\Throwable $e) {
+                // Fall through to RedBean if available.
+            }
+        }
+
         if (!is_object($db) || !method_exists($db, 'dispense') || !method_exists($db, 'store')) {
             return '';
         }
@@ -1087,16 +1212,8 @@ final class CallbackProcessor
             }
 
             $tx->invoice_id = (int) ($fields['invoice_id'] ?? ($payment['invoice_id'] ?? 0));
-            $gatewayId = null;
-            if (isset($invoiceModel->gateway_id) && is_numeric($invoiceModel->gateway_id) && (int) $invoiceModel->gateway_id > 0) {
-                $gatewayId = (int) $invoiceModel->gateway_id;
-            } elseif (method_exists($db, 'findOne')) {
-                $gw = $db->findOne('PayGateway', 'gateway = :gw', [':gw' => 'Paymos']);
-                if (is_object($gw) && isset($gw->id) && is_numeric($gw->id)) {
-                    $gatewayId = (int) $gw->id;
-                }
-            }
-            if ($gatewayId !== null) {
+            $gatewayId = self::resolveGatewayId($di, $invoiceModel);
+            if ($gatewayId !== null && $gatewayId > 0) {
                 $tx->gateway_id = $gatewayId;
             }
 
@@ -1107,9 +1224,7 @@ final class CallbackProcessor
             $tx->amount = (string) ($fields['amount'] ?? ($payment['amount'] ?? '0'));
             $tx->currency = (string) ($fields['currency'] ?? ($payment['currency'] ?? ''));
             $tx->validate_ipn = 1;
-            $tx->ip = isset($_SERVER['REMOTE_ADDR']) && is_scalar($_SERVER['REMOTE_ADDR'])
-                ? substr((string) $_SERVER['REMOTE_ADDR'], 0, 45)
-                : null;
+            $tx->ip = $ip;
             $timestamp = date('Y-m-d H:i:s', $now);
             $tx->created_at = $timestamp;
             $tx->updated_at = $timestamp;
@@ -1123,6 +1238,72 @@ final class CallbackProcessor
         }
 
         return '';
+    }
+
+    /**
+     * @param mixed $di
+     */
+    private static function resolveGatewayId($di, ?object $invoiceModel): ?int
+    {
+        if (is_object($invoiceModel)) {
+            if (method_exists($invoiceModel, 'getGateway')) {
+                $gw = $invoiceModel->getGateway();
+                if (is_object($gw)) {
+                    $gwId = method_exists($gw, 'getId') ? $gw->getId() : ($gw->id ?? null);
+                    if (is_numeric($gwId) && (int) $gwId > 0) {
+                        return (int) $gwId;
+                    }
+                }
+            }
+            if (method_exists($invoiceModel, 'getGatewayId') && is_numeric($invoiceModel->getGatewayId()) && (int) $invoiceModel->getGatewayId() > 0) {
+                return (int) $invoiceModel->getGatewayId();
+            }
+            if (isset($invoiceModel->gateway_id) && is_numeric($invoiceModel->gateway_id) && (int) $invoiceModel->gateway_id > 0) {
+                return (int) $invoiceModel->gateway_id;
+            }
+        }
+
+        $em = self::readDiKey($di, 'em');
+        if (is_object($em)) {
+            if (method_exists($em, 'getRepository') && class_exists('Box\\Mod\\Invoice\\Entity\\PayGateway')) {
+                try {
+                    $gw = $em->getRepository('Box\\Mod\\Invoice\\Entity\\PayGateway')->findOneBy(['gateway' => 'Paymos']);
+                    if (is_object($gw)) {
+                        $gwId = method_exists($gw, 'getId') ? $gw->getId() : ($gw->id ?? null);
+                        if (is_numeric($gwId) && (int) $gwId > 0) {
+                            return (int) $gwId;
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    // Continue.
+                }
+            }
+            if (method_exists($em, 'getConnection')) {
+                try {
+                    $conn = $em->getConnection();
+                    $val = self::fetchSingleColumnFromConnection($conn, 'SELECT id FROM pay_gateway WHERE gateway = ? LIMIT 1', ['Paymos']);
+                    if (is_numeric($val) && (int) $val > 0) {
+                        return (int) $val;
+                    }
+                } catch (\Throwable $e) {
+                    // Continue.
+                }
+            }
+        }
+
+        $db = self::readDiKey($di, 'db');
+        if (is_object($db) && method_exists($db, 'findOne')) {
+            try {
+                $gw = $db->findOne('PayGateway', 'gateway = :gw', [':gw' => 'Paymos']);
+                if (is_object($gw) && isset($gw->id) && is_numeric($gw->id) && (int) $gw->id > 0) {
+                    return (int) $gw->id;
+                }
+            } catch (\Throwable $e) {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -1178,7 +1359,7 @@ final class CallbackProcessor
      * @param mixed $transactionRecordId
      * @param array<string, mixed> $fields
      */
-    private static function updateTransactionRecord($di, $apiAdmin, $transactionRecordId, array $fields, int $now): void
+    private static function updateTransactionRecord($di, $apiAdmin, $transactionRecordId, array $fields, int $now, ?object $invoiceModel = null): void
     {
         if ($transactionRecordId === null || $transactionRecordId === '') {
             return;
@@ -1188,7 +1369,11 @@ final class CallbackProcessor
         if (is_object($em) && method_exists($em, 'find')) {
             $tx = self::findDoctrineEntity($em, self::DOCTRINE_TRANSACTION_ENTITY, (int) $transactionRecordId);
             if (is_object($tx)) {
-                self::applyDoctrineTransactionFields($tx, $fields, $now);
+                $invoiceForTx = $invoiceModel;
+                if ($invoiceForTx === null && isset($fields['invoice_id']) && is_numeric($fields['invoice_id'])) {
+                    $invoiceForTx = self::findDoctrineEntity($em, self::DOCTRINE_INVOICE_ENTITY, (int) $fields['invoice_id']);
+                }
+                self::applyDoctrineTransactionFields($tx, $fields, $now, $invoiceForTx);
                 if (method_exists($em, 'persist')) {
                     $em->persist($tx);
                 }
@@ -1318,11 +1503,29 @@ final class CallbackProcessor
     /**
      * @param mixed $di
      */
-    private static function extractEntityInvoiceAmount($di, object $model): string
+    private static function extractEntityInvoiceAmount($di, object $model, string $status = ''): string
     {
+        if ($status !== 'paid') {
+            if (method_exists($model, 'getBalanceDue')) {
+                $due = $model->getBalanceDue();
+                if (is_scalar($due) && trim((string) $due) !== '') {
+                    return (string) $due;
+                }
+            }
+            if (isset($model->balance_due) && is_scalar($model->balance_due) && trim((string) $model->balance_due) !== '') {
+                return (string) $model->balance_due;
+            }
+        }
+
         $modService = self::readDiKey($di, 'mod_service');
         if (is_callable($modService)) {
             $invoiceService = $modService('invoice');
+            if ($status !== 'paid' && is_object($invoiceService) && method_exists($invoiceService, 'getBalanceDue')) {
+                $due = $invoiceService->getBalanceDue($model);
+                if (is_scalar($due) && trim((string) $due) !== '') {
+                    return (string) $due;
+                }
+            }
             if (is_object($invoiceService) && method_exists($invoiceService, 'getTotalWithTax')) {
                 return (string) $invoiceService->getTotalWithTax($model);
             }
@@ -1340,9 +1543,9 @@ final class CallbackProcessor
 
     /**
      * Close the FOSSBilling invoice from the client balance the way the bundled gateways do
-     * (PayPalEmail 0.8.9): an "Add funds" invoice is marked paid without spending the balance
-     * it just topped up; any other invoice is approved first (tryPayWithCredits skips
-     * unapproved invoices) and then paid from the balance.
+     * (PayPalEmail 0.8.9 & FOSSBilling 2.0): an "Add funds" invoice is marked paid without
+     * spending the balance it just topped up; any other invoice is issued/approved first
+     * (tryPayWithCredits skips unissued/unapproved invoices) and then paid from the balance.
      *
      * @param mixed $invoiceService
      */
@@ -1361,21 +1564,26 @@ final class CallbackProcessor
             return;
         }
 
-        if (self::isInvoiceModelApproved($invoiceModel) === false && method_exists($invoiceService, 'approveInvoice')) {
-            $invoiceService->approveInvoice($invoiceModel, ['use_credits' => false]);
+        if (self::isInvoiceModelApproved($invoiceModel) === false) {
+            if (method_exists($invoiceService, 'issueInvoice')) {
+                $invoiceService->issueInvoice($invoiceModel, ['use_credits' => false]);
+            } elseif (method_exists($invoiceService, 'approveInvoice')) {
+                $invoiceService->approveInvoice($invoiceModel, ['use_credits' => false]);
+            }
         }
         $invoiceService->payInvoiceWithCredits($invoiceModel);
     }
 
     /**
-     * Whether addFunds() wrote the client_balance row for this credit (type `transaction`,
-     * the rel_id the plugin passed). null when the ledger cannot be read.
+     * Whether addFunds() wrote the client_balance row for this credit `(client_id, type, rel_id)`.
+     * Supports both RedBean (`$di['db']`) and Doctrine-only 2.0 (`$di['em']->getConnection()`).
+     * Returns null when the ledger cannot be read.
      *
-     * @param mixed $db
+     * @param mixed $di
      */
-    private static function balanceHasCredit($db, object $clientModel, string $relId): ?bool
+    private static function balanceHasCredit($di, object $clientModel, string $relId, string $type = 'transaction'): ?bool
     {
-        if ($relId === '' || !is_object($db) || !method_exists($db, 'findOne')) {
+        if ($relId === '' || trim($type) === '') {
             return null;
         }
         $clientId = method_exists($clientModel, 'getId') ? $clientModel->getId() : ($clientModel->id ?? null);
@@ -1383,28 +1591,90 @@ final class CallbackProcessor
             return null;
         }
 
-        try {
-            $row = $db->findOne('ClientBalance', 'client_id = :client_id AND type = :type AND rel_id = :rel_id', [
-                ':client_id' => (int) $clientId,
-                ':type' => 'transaction',
-                ':rel_id' => $relId,
-            ]);
-        } catch (\Throwable $e) {
-            return null;
+        $db = self::readDiKey($di, 'db');
+        if (is_object($db) && method_exists($db, 'findOne')) {
+            try {
+                $row = $db->findOne('ClientBalance', 'client_id = :client_id AND type = :type AND rel_id = :rel_id', [
+                    ':client_id' => (int) $clientId,
+                    ':type' => $type,
+                    ':rel_id' => $relId,
+                ]);
+                return $row !== null && $row !== false;
+            } catch (\Throwable $e) {
+                return null;
+            }
         }
 
-        return $row !== null && $row !== false;
+        $em = self::readDiKey($di, 'em');
+        if (is_object($em) && method_exists($em, 'getConnection')) {
+            try {
+                $conn = $em->getConnection();
+                $found = self::fetchSingleColumnFromConnection(
+                    $conn,
+                    'SELECT 1 FROM client_balance WHERE client_id = ? AND type = ? AND rel_id = ? LIMIT 1',
+                    [(int) $clientId, $type, $relId]
+                );
+                if ($found !== self::CONNECTION_UNSUPPORTED) {
+                    return $found !== false && $found !== null;
+                }
+            } catch (\Throwable $e) {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    private const CONNECTION_UNSUPPORTED = '__PAYMOS_CONN_UNSUPPORTED__';
+
+    /**
+     * @param mixed $conn
+     * @param array<int, mixed> $params
+     * @return mixed
+     */
+    private static function fetchSingleColumnFromConnection($conn, string $sql, array $params)
+    {
+        if (is_object($conn) && method_exists($conn, 'fetchOne')) {
+            return $conn->fetchOne($sql, $params);
+        }
+        if (is_object($conn) && method_exists($conn, 'executeQuery')) {
+            $result = $conn->executeQuery($sql, $params);
+            if (is_object($result) && method_exists($result, 'fetchOne')) {
+                return $result->fetchOne();
+            }
+            if (is_object($result) && method_exists($result, 'fetchColumn')) {
+                return $result->fetchColumn();
+            }
+        }
+        if ($conn instanceof \PDO) {
+            $stmt = $conn->prepare($sql);
+            $stmt->execute($params);
+            return $stmt->fetchColumn();
+        }
+        if (is_object($conn) && method_exists($conn, 'getNativeConnection')) {
+            $native = $conn->getNativeConnection();
+            if ($native instanceof \PDO) {
+                $stmt = $native->prepare($sql);
+                $stmt->execute($params);
+                return $stmt->fetchColumn();
+            }
+        }
+
+        return self::CONNECTION_UNSUPPORTED;
     }
 
     /**
-     * null when the model does not expose its approval flag.
+     * null when the model does not expose its issued/approved flag.
      */
     private static function isInvoiceModelApproved(object $invoiceModel): ?bool
     {
-        foreach (['isApproved', 'getApproved'] as $method) {
+        foreach (['isIssued', 'getIssued', 'isApproved', 'getApproved'] as $method) {
             if (method_exists($invoiceModel, $method)) {
                 return (bool) $invoiceModel->{$method}();
             }
+        }
+        if (isset($invoiceModel->issued) && is_scalar($invoiceModel->issued)) {
+            return (bool) (int) $invoiceModel->issued;
         }
         if (isset($invoiceModel->approved) && is_scalar($invoiceModel->approved)) {
             return (bool) (int) $invoiceModel->approved;
@@ -1458,15 +1728,28 @@ final class CallbackProcessor
     /**
      * @param array<string, mixed> $fields
      */
-    private static function applyDoctrineTransactionFields(object $tx, array $fields, int $now): void
+    private static function applyDoctrineTransactionFields(object $tx, array $fields, int $now, ?object $invoiceModel = null): void
     {
+        if ($invoiceModel !== null && method_exists($tx, 'setInvoice')) {
+            try {
+                if (self::acceptsFirstArgument(new \ReflectionMethod($tx, 'setInvoice'), $invoiceModel)) {
+                    $tx->setInvoice($invoiceModel);
+                }
+            } catch (\Throwable $e) {
+                // Fall through to scalar setters.
+            }
+        }
+
         $setterMap = [
             'txn_id' => 'setTxnId',
             'txn_status' => 'setTxnStatus',
             'status' => 'setStatus',
+            'type' => 'setType',
             'amount' => 'setAmount',
             'currency' => 'setCurrency',
             'invoice_id' => 'setInvoiceId',
+            'ip' => 'setIp',
+            'validate_ipn' => 'setValidateIpn',
             'note' => 'setNote',
         ];
 
@@ -1475,19 +1758,91 @@ final class CallbackProcessor
                 continue;
             }
             $value = $fields[$field];
+            if ($value === null && in_array($field, ['ip', 'note'], true)) {
+                continue;
+            }
             if ($field === 'amount') {
                 $value = self::coerceNumericSetterArg($tx, $method, $value);
             } elseif ($field === 'invoice_id') {
                 $value = (int) $value;
+            } elseif ($field === 'validate_ipn') {
+                $value = self::coerceBoolOrIntSetterArg($tx, $method, (bool) $value);
             } else {
                 $value = (string) $value;
             }
             $tx->{$method}($value);
         }
 
+        if (isset($fields['created_at']) && method_exists($tx, 'setCreatedAt')) {
+            $tx->setCreatedAt(self::coerceDateTimeSetterArg($tx, 'setCreatedAt', (int) $fields['created_at']));
+        }
         if (method_exists($tx, 'setUpdatedAt')) {
             $tx->setUpdatedAt(self::coerceDateTimeSetterArg($tx, 'setUpdatedAt', $now));
         }
+    }
+
+    private static function acceptsFirstArgument(\ReflectionMethod $method, object $argument): bool
+    {
+        $params = $method->getParameters();
+        if (!isset($params[0])) {
+            return false;
+        }
+        $type = $params[0]->getType();
+        if ($type === null) {
+            return true;
+        }
+        if (!$type instanceof \ReflectionNamedType) {
+            return false;
+        }
+        if ($type->isBuiltin()) {
+            return in_array($type->getName(), ['object', 'mixed'], true);
+        }
+
+        return is_a($argument, $type->getName());
+    }
+
+    /**
+     * @return bool|int
+     */
+    private static function coerceBoolOrIntSetterArg(object $entity, string $method, bool $value)
+    {
+        try {
+            $ref = new \ReflectionMethod($entity, $method);
+            $params = $ref->getParameters();
+            if (isset($params[0])) {
+                $type = $params[0]->getType();
+                if ($type instanceof \ReflectionNamedType && $type->getName() === 'int') {
+                    return $value ? 1 : 0;
+                }
+            }
+        } catch (\Throwable $e) {
+            // Default to bool.
+        }
+
+        return $value;
+    }
+
+    private static function isTransientRuntimeMessage(string $message): bool
+    {
+        if (strpos($message, 'Paymos HTTP error:') === 0) {
+            return true;
+        }
+
+        $lower = strtolower($message);
+        foreach ([
+            'lock timeout',
+            'timed out',
+            'connection refused',
+            'could not resolve host',
+            'temporarily unavailable',
+            'deadlock',
+        ] as $needle) {
+            if (strpos($lower, $needle) !== false) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

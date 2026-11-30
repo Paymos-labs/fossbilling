@@ -114,6 +114,7 @@ final class ConnectHandler
         $sandboxReady = false;
         $liveReady = false;
         $refundsCapable = false;
+        $decryptionError = false;
 
         try {
             $credentials = $this->credentialStore->loadCredentials();
@@ -132,6 +133,11 @@ final class ConnectHandler
             }
         } catch (\Throwable $e) {
             $connected = false;
+            try {
+                $decryptionError = $this->credentialStore->hasStoredCredentials();
+            } catch (\Throwable $ignore) {
+                $decryptionError = false;
+            }
         }
 
         $settings = $this->credentialStore->loadSettings();
@@ -139,6 +145,7 @@ final class ConnectHandler
 
         return [
             'connected' => $connected,
+            'decryption_error' => $decryptionError,
             'sandbox_configured' => $sandboxReady,
             'live_configured' => $liveReady,
             'refunds_capable' => $refundsCapable,

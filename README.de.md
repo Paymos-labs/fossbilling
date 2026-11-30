@@ -16,7 +16,7 @@ Offizielles FOSSBilling-Modul samt Zahlungsgateway-Adapter (`modules/Paymos/` + 
 - Ein nicht-leerer `salt`-Wert in der FOSSBilling-Datei `config.php`
 - Ein Paymos-Konto mit ausgewähltem Zielprojekt im Paymos-Dashboard
 
-Bei der Installation ist kein Composer-Schritt nötig: Das Paymos PHP SDK (`paymos/php-sdk >= 1.11.0`) ist bereits unter `modules/Paymos/vendor/` enthalten. Admin-Oberfläche und Checkout-Meldungen werden in sechs Sprachen ausgeliefert: Englisch, Russisch, Deutsch, Spanisch, Türkisch und Chinesisch (vereinfacht) (`zh-Hans`).
+Bei der Installation ist kein Composer-Schritt nötig: Das Paymos PHP SDK (`paymos/php-sdk >= 1.12.0`) ist bereits unter `modules/Paymos/vendor/` enthalten. Admin-Oberfläche und Checkout-Meldungen werden in sechs Sprachen ausgeliefert: Englisch, Russisch, Deutsch, Spanisch, Türkisch und Chinesisch (vereinfacht) (`zh-Hans`).
 
 ## Installation und Verbindung
 

@@ -38,10 +38,20 @@ if (!class_exists('Payment_AdapterAbstract', false)) {
         /** @var array<string, mixed> */
         protected $config = [];
 
-        /** @param mixed $config */
+        /**
+         * Mirrors upstream FOSSBilling 0.8.7-0.8.9 & 2.0/main Payment_AdapterAbstract::__construct():
+         * throws Payment_Exception(6001) when gateway URLs are missing (e.g. during validateGatewayConfig()).
+         *
+         * @param mixed $config
+         */
         public function __construct($config)
         {
             $this->config = is_array($config) ? $config : [];
+            foreach (['return_url' => 'Return URL', 'cancel_url' => 'Cancel URL', 'notify_url' => 'Notify URL', 'redirect_url' => 'Redirect URL'] as $key => $label) {
+                if (!isset($this->config[$key]) || !is_scalar($this->config[$key]) || trim((string) $this->config[$key]) === '') {
+                    throw new \Payment_Exception($label . ' for the payment gateway was not set', [], 6001);
+                }
+            }
         }
 
         /** @return mixed */
@@ -181,6 +191,22 @@ final class InMemoryDbDriver implements DbDriverInterface
         $this->ddlExecCount++;
         if (preg_match('/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)/i', $sql, $m) === 1) {
             $this->existingTables[$m[1]] = true;
+            return;
+        }
+        if (preg_match('/DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)/i', $sql, $m) === 1) {
+            $table = $m[1];
+            unset($this->existingTables[$table]);
+            if ($table === 'paymos_module_state') {
+                $this->state = [];
+            } elseif ($table === 'paymos_webhook_events') {
+                $this->events = [];
+            } elseif ($table === 'paymos_invoice_snapshots') {
+                $this->snapshots = [];
+            } elseif ($table === 'paymos_refund_intents') {
+                $this->refundIntents = [];
+            } elseif ($table === 'paymos_external_refunds') {
+                $this->externalRefunds = [];
+            }
         }
     }
 
@@ -326,6 +352,12 @@ final class InMemoryDbDriver implements DbDriverInterface
             return 1;
         }
 
+        if ($normalized === 'DELETE FROM paymos_module_state') {
+            $count = count($this->state);
+            $this->state = [];
+            return $count;
+        }
+
         if ($normalized === 'DELETE FROM paymos_module_state WHERE state_key = ?') {
             $key = (string) $params[0];
             if (!isset($this->state[$key])) {
@@ -386,7 +418,25 @@ final class InMemoryDbDriver implements DbDriverInterface
             return 1;
         }
 
-        if (str_starts_with($normalized, 'UPDATE paymos_invoice_snapshots SET paymos_invoice_id = ?,')) {
+        if ($normalized === "UPDATE paymos_invoice_snapshots SET paymos_invoice_id = ?, payment_url = ?, status = ?, expires_at = ?, updated_at = ? WHERE external_order_id = ? AND status = ? AND (final_status IS NULL OR final_status = '')") {
+            $extId = (string) $params[5];
+            $expectedStatus = (string) $params[6];
+            if (!isset($this->snapshots[$extId])) {
+                return 0;
+            }
+            $row = $this->snapshots[$extId];
+            if ($row['status'] !== $expectedStatus || ($row['final_status'] !== null && $row['final_status'] !== '')) {
+                return 0;
+            }
+            $this->snapshots[$extId]['paymos_invoice_id'] = (string) $params[0];
+            $this->snapshots[$extId]['payment_url'] = (string) $params[1];
+            $this->snapshots[$extId]['status'] = (string) $params[2];
+            $this->snapshots[$extId]['expires_at'] = $params[3] === null ? null : (int) $params[3];
+            $this->snapshots[$extId]['updated_at'] = (int) $params[4];
+            return 1;
+        }
+
+        if (str_starts_with($normalized, 'UPDATE paymos_invoice_snapshots SET paymos_invoice_id = ?, platform_ref = ?,')) {
             $extId = (string) $params[17];
             if (!isset($this->snapshots[$extId])) {
                 return 0;
@@ -798,13 +848,13 @@ $runner->test('php -l syntax check passes for all PHP files in modules/ and libr
     TestRunner::assertTrue($count >= 25, 'Expected at least 25 PHP source/locale files, found ' . $count);
 });
 
-$runner->test('manifest.json conforms to schemas.fossbilling.net/manifest/v1.json and Paymos-labs/fossbilling', function () use ($pluginRoot): void {
+$runner->test('manifest.json omits invalid $schema and matches Paymos-labs/fossbilling metadata', function () use ($pluginRoot): void {
     $path = $pluginRoot . '/modules/Paymos/manifest.json';
     TestRunner::assertTrue(is_file($path), 'modules/Paymos/manifest.json must exist');
     $json = json_decode((string) file_get_contents($path), true);
     TestRunner::assertTrue(is_array($json), 'manifest.json must decode to array');
 
-    TestRunner::assertEquals('https://schemas.fossbilling.net/manifest/v1.json', $json['$schema'] ?? null);
+    TestRunner::assertTrue(!array_key_exists('$schema', $json), 'manifest.json must not declare invalid $schema');
     TestRunner::assertEquals('mod', $json['type'] ?? null);
     TestRunner::assertEquals('paymos', $json['id'] ?? null);
     TestRunner::assertTrue(
@@ -1902,13 +1952,19 @@ $runner->test('Contract 5: Full async refund -> no premature debit while process
     // Mock FOSSBilling 2.0 Invoice\Service with 4-param refundInvoice($invoice, $note, $returnUrl, array $options)
     $fb20State = new \stdClass();
     $fb20State->refundCalls = [];
-    $fb20Invoice = new class {
+    $fb20Gateway = new class {
+        public function getId(): int { return 7; }
+    };
+    $fb20Invoice = new class($fb20Gateway) {
         public string $status = 'paid';
+        private object $gateway;
+        public function __construct(object $gw) { $this->gateway = $gw; }
         public function getStatus(): string { return $this->status; }
         public function setStatus(string $s): void { $this->status = $s; }
         public function getTotal(): string { return '150.00'; }
         public function getCurrency(): string { return 'USD'; }
         public function getClientId(): int { return 81; }
+        public function getGateway(): object { return $this->gateway; }
     };
     $di20 = [
         'config' => ['salt' => $salt, 'url' => 'https://billing.example'],
@@ -2057,25 +2113,32 @@ $runner->test('Contract 5: Full async refund -> no premature debit while process
     TestRunner::assertEquals(200, $whRes['http_status']);
     TestRunner::assertEquals('refund_processed', $whRes['status']);
 
-    // Verify FOSSBilling 2.0 external_reversal projection ran ONCE!
+    // Verify FOSSBilling 2.0 external_reversal projection ran ONCE with canonical receipt schema!
     TestRunner::assertEquals(1, count($fb20State->refundCalls));
     $opts = $fb20State->refundCalls[0]['options'];
     TestRunner::assertEquals(true, $opts['gateway_returned'] ?? null);
     TestRunner::assertEquals(false, $opts['gateway_refund'] ?? null);
-    TestRunner::assertEquals('paymos_refund_' . $wdrId, $opts['external_reversal']['reference'] ?? null);
+    TestRunner::assertEquals(7, $opts['external_reversal']['gateway_id'] ?? null);
+    TestRunner::assertEquals('paymos_refund_' . $wdrId, $opts['external_reversal']['reversal_id'] ?? null);
+    TestRunner::assertEquals('0xtx_801', $opts['external_reversal']['payment_id'] ?? null);
+    TestRunner::assertEquals(150.0, $opts['external_reversal']['amount'] ?? null);
     TestRunner::assertEquals('refunded', $fb20Invoice->status);
 
     $finalIntent = $refundStore->getIntent($intent->operationId());
     TestRunner::assertEquals(RefundStates::COMPLETED, $finalIntent->cashState());
     TestRunner::assertEquals(RefundStates::PROJECTION_APPLIED, $finalIntent->projectionState());
 
-    // Adapter listRefundsForTransaction surfaces the completed refund
+    // Adapter listRefundsForTransaction surfaces the completed refund with FOSSBilling 2.0 fields (id, invoice_id, amount, lines)
     $paymosAdapter = new Payment_Adapter_Paymos(['mode' => 'live']);
     $paymosAdapter->setDbDriver($db);
     $paymosAdapter->setCredentialStore($credStore);
     $paymosAdapter->setRefundAdapter($adapter);
-    $listed = $paymosAdapter->listRefundsForTransaction('0xtx_801');
+    $listed = $paymosAdapter->listRefundsForTransaction('0xtx_801', 'USD');
     TestRunner::assertEquals(1, count($listed));
+    TestRunner::assertEquals($wdrId, $listed[0]['id']);
+    TestRunner::assertEquals(801, $listed[0]['invoice_id']);
+    TestRunner::assertEquals(150.0, $listed[0]['amount']);
+    TestRunner::assertEquals([], $listed[0]['lines']);
     TestRunner::assertEquals($wdrId, $listed[0]['withdrawal_id']);
 });
 
@@ -2387,17 +2450,16 @@ $runner->test('Contract 5: Overpayment refund leaves invoice paid, RefundDiscove
     $adaptToken = RefundIntentStore::uuid();
 
     // Processing -> throws controlled Payment_Exception so FOSSBilling 2.0 does NOT prematurely mark refunded
-    TestRunner::assertThrows(\Payment_Exception::class, static fn () => $paymosAdapt->refundPayment(804, '0xtx_adapt_804', '60.00', null, ['mode' => 'full', 'request_token' => $adaptToken]));
+    TestRunner::assertThrows(\Payment_Exception::class, static fn () => $paymosAdapt->refundPayment('0xtx_adapt_804', 60.0, 'USD', ['invoice_id' => 804, 'request_token' => $adaptToken]));
     TestRunner::assertEquals('paid', $rbInvoices[804]->status, 'Invoice 804 must stay paid while processing');
 
-    // Completed -> same token completes and returns completed status
+    // Completed -> same token completes and returns withdrawal ID string per FOSSBilling 2.0 contract
     $adaptTransport->status = 'completed';
-    $adaptDone = $paymosAdapt->refundPayment(804, '0xtx_adapt_804', '60.00', null, ['mode' => 'full', 'request_token' => $adaptToken]);
-    TestRunner::assertEquals('completed', $adaptDone['status']);
-    TestRunner::assertEquals('wdr_adapt_804', $adaptDone['withdrawal_id']);
+    $adaptDone = $paymosAdapt->refundPayment('0xtx_adapt_804', 60.0, 'USD', ['invoice_id' => 804, 'request_token' => $adaptToken]);
+    TestRunner::assertEquals('wdr_adapt_804', $adaptDone);
     TestRunner::assertEquals('refunded', $rbInvoices[804]->status);
 
-    // R7: Calling refundPayment() repeatedly WITHOUT request_token while processing reuses active full intent token idempotently
+    // R7: Calling refundPayment() repeatedly WITHOUT request_token (and without metadata.invoice_id) resolves via txnId & reuses active full intent token idempotently
     $snapshots->save([
         'external_order_id' => 'fossbilling_805_0',
         'paymos_invoice_id' => 'inv_adapt_805',
@@ -2463,21 +2525,21 @@ $runner->test('Contract 5: Overpayment refund leaves invoice paid, RefundDiscove
     $r7Adapt->setCredentialStore($credStore);
     $r7Adapt->setRefundAdapter($r7Refund);
 
-    // 1st call (no request_token) -> creates 1 intent and throws controlled pending Payment_Exception
-    TestRunner::assertThrows(\Payment_Exception::class, static fn () => $r7Adapt->refundPayment(805, '0xtx_adapt_805', '45.00'));
+    // 1st call (no request_token, no metadata) -> resolves invoice #805 via snapshot txn_id, creates 1 intent and throws controlled pending Payment_Exception
+    TestRunner::assertThrows(\Payment_Exception::class, static fn () => $r7Adapt->refundPayment('0xtx_adapt_805', 45.0, 'USD'));
     TestRunner::assertEquals(1, $r7Transport->postCount);
     // 2nd call (still no request_token, still pending) -> reuses active token (MUST NOT fail with refund_payment_has_unresolved_intent and MUST NOT re-POST!)
     try {
-        $r7Adapt->refundPayment(805, '0xtx_adapt_805', '45.00');
+        $r7Adapt->refundPayment('0xtx_adapt_805', 45.0, 'USD');
         throw new \RuntimeException('Expected pending Payment_Exception');
     } catch (\Payment_Exception $pe) {
         TestRunner::assertTrue(!str_contains($pe->getMessage(), 'refund_payment_has_unresolved_intent'), 'Retry must reuse active intent token instead of failing with unresolved_intent');
     }
     TestRunner::assertEquals(1, $r7Transport->postCount, 'Retry without request_token must NEVER double-POST /v1/refunds');
-    // 3rd call once completed (still no request_token) -> reuses active token and completes!
+    // 3rd call once completed (still no request_token) -> reuses active token and returns withdrawal_id string!
     $r7Transport->status = 'completed';
-    $r7Done = $r7Adapt->refundPayment(805, '0xtx_adapt_805', '45.00');
-    TestRunner::assertEquals('completed', $r7Done['status']);
+    $r7Done = $r7Adapt->refundPayment('0xtx_adapt_805', 45.0, 'USD');
+    TestRunner::assertEquals('wdr_adapt_805', $r7Done);
     TestRunner::assertEquals('refunded', $rbInvoices[805]->status);
     TestRunner::assertEquals(1, $r7Transport->postCount);
 
@@ -3536,6 +3598,1107 @@ $runner->test('Review R-plugins-10: a manual review note is written once per cas
     TestRunner::assertEquals([], $rig['host']['state']->funds, 'An unconfirmed credit must never be repeated');
     $manual = array_filter($rig['notes']->getArrayCopy(), static fn (string $n): bool => strpos($n, 'Manual review') === 0);
     TestRunner::assertEquals(1, count($manual), 'Three deliveries of one case must leave one note');
+});
+
+// ---------------------------------------------------------------------------
+// 8. Exhaustive 28-Bug Audit Regressions (FOSSBilling 0.6/0.7/0.8.9/2.0)
+// ---------------------------------------------------------------------------
+
+$runner->test('Audit #1/#5/#7: FOSSBilling 0.6/0.7 subprocess verifies getDi(): ?Pimple\\Container, Box_Event cron hook Reflection, and md5(session_id()) CSRF', function () use ($pluginRoot): void {
+    $probeCode = <<<'PHP'
+namespace Pimple {
+    class Container implements \ArrayAccess {
+        private array $values = [];
+        public function __construct(array $values = []) { $this->values = $values; }
+        public function offsetExists($id): bool { return array_key_exists($id, $this->values); }
+        #[\ReturnTypeWillChange]
+        public function offsetGet($id) { return $this->values[$id]; }
+        public function offsetSet($id, $value): void { $this->values[$id] = $value; }
+        public function offsetUnset($id): void { unset($this->values[$id]); }
+    }
+}
+namespace FOSSBilling {
+    interface InjectionAwareInterface {
+        public function setDi(\Pimple\Container|null $di): void;
+        public function getDi(): ?\Pimple\Container;
+    }
+}
+namespace {
+    abstract class Api_Abstract {
+        protected $di = null;
+        protected $service = null;
+        public function setDi($di): void { $this->di = $di; }
+        public function getDi(): ?\Pimple\Container { return $this->di instanceof \Pimple\Container ? $this->di : null; }
+        public function setService($service): void { $this->service = $service; }
+        public function getService() { return $this->service; }
+    }
+    class Payment_Exception extends \Exception {
+        public function __construct(string $message = '', ?array $variables = null, int $code = 0) { parent::__construct($message, $code); }
+    }
+    abstract class Payment_AdapterAbstract {
+        protected $config = [];
+        public function __construct($config) {
+            throw new \Payment_Exception('Return URL for the payment gateway was not set', [], 6001);
+        }
+    }
+    class Box_Event {
+        private ?\Pimple\Container $di;
+        public function __construct(?\Pimple\Container $di) { $this->di = $di; }
+        public function getDi(): ?\Pimple\Container { return $this->di; }
+    }
+
+    $root = $argv[1];
+    require_once $root . '/modules/Paymos/Service.php';
+    require_once $root . '/modules/Paymos/Controller/Admin.php';
+    require_once $root . '/modules/Paymos/Api/Admin.php';
+    require_once $root . '/modules/Paymos/Api/Guest.php';
+    require_once $root . '/library/Payment/Adapter/Paymos/Paymos.php';
+
+    $di = new \Pimple\Container([
+        'config' => ['salt' => 'fb06-salt-123', 'url' => 'https://legacy06.example'],
+        'auth' => new class { public function isAdminLoggedIn(): bool { return true; } },
+        'is_admin_logged' => true,
+        'session' => new class { public function get(string $k) { return null; } },
+    ]);
+
+    // Bug #1: Service, Controller\Admin, and Payment_Adapter_Paymos compile & return ?\Pimple\Container
+    $svc = new \Box\Mod\Paymos\Service();
+    $svc->setDi($di);
+    if ($svc->getDi() !== $di) { exit(11); }
+
+    $ctrl = new \Box\Mod\Paymos\Controller\Admin();
+    $ctrl->setDi($di);
+    if ($ctrl->getDi() !== $di) { exit(12); }
+
+    $adapter = new \Payment_Adapter_Paymos(['test_mode' => true]);
+    $adapter->setDi($di);
+    if ($adapter->getDi() !== $di) { exit(13); }
+
+    // Bug #7: Hook\Service::canBeConnected() requires static onAfterAdminCronRun(\Box_Event $event)
+    $ref = new \ReflectionMethod(\Box\Mod\Paymos\Service::class, 'onAfterAdminCronRun');
+    $params = $ref->getParameters();
+    $paramType = isset($params[0]) ? $params[0]->getType() : null;
+    if (!$ref->isStatic() || !($paramType instanceof \ReflectionNamedType) || $paramType->getName() !== 'Box_Event') {
+        exit(14);
+    }
+    // Invoke static listener safely (unconnected returns cleanly without throwing)
+    \Box\Mod\Paymos\Service::onAfterAdminCronRun(new \Box_Event($di));
+
+    // Bug #5: Legacy 0.6/0.7 md5(session_id()) CSRF fallback when session has no csrf_token
+    session_id('fb06legacysession123');
+    @session_start();
+    $expectedLegacyCsrf = hash('md5', session_id());
+    $api = new \Box\Mod\Paymos\Api\Admin();
+    $api->setDi($di);
+    $api->authorize(['CSRFToken' => $expectedLegacyCsrf], true, 'manage_settings');
+    try {
+        $api->authorize(['CSRFToken' => 'wrong-token'], true, 'manage_settings');
+        exit(15);
+    } catch (\RuntimeException $e) {
+        if ($e->getMessage() !== 'paymos_csrf_invalid') { exit(16); }
+    }
+
+    $renderStub = new class {
+        public array $vars = [];
+        public function render(string $tpl, array $vars): array { $this->vars = $vars; return $vars; }
+    };
+    $ctrl->get_refunds($renderStub);
+    if (($renderStub->vars['csrf_token'] ?? '') !== $expectedLegacyCsrf) {
+        exit(17);
+    }
+    session_write_close();
+
+    echo 'OK_06_07';
+}
+PHP;
+    $tmp = tempnam(sys_get_temp_dir(), 'fb0607_probe_');
+    file_put_contents($tmp, "<?php\n" . $probeCode);
+    $out = [];
+    $exit = 0;
+    exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tmp) . ' ' . escapeshellarg($pluginRoot) . ' 2>&1', $out, $exit);
+    @unlink($tmp);
+    TestRunner::assertEquals(0, $exit, 'FOSSBilling 0.6/0.7 subprocess probe failed: ' . implode("\n", $out));
+    TestRunner::assertEquals('OK_06_07', trim(implode('', $out)));
+});
+
+$runner->test('Audit #1/#2/#3/#4/#7/#8/#9/#10/#17/#18/#19: FOSSBilling 2.0/main subprocess verifies Core namespaces, AsEventListener, Doctrine-only settlement, JsonResponse, RetryableCallbackException, InformationException', function () use ($pluginRoot): void {
+    $probeCode = <<<'PHP'
+namespace Pimple {
+    class Container implements \ArrayAccess {
+        private array $values = [];
+        public function __construct(array $values = []) { $this->values = $values; }
+        public function offsetExists($id): bool { return array_key_exists($id, $this->values); }
+        #[\ReturnTypeWillChange]
+        public function offsetGet($id) { return $this->values[$id]; }
+        public function offsetSet($id, $value): void { $this->values[$id] = $value; }
+        public function offsetUnset($id): void { unset($this->values[$id]); }
+    }
+}
+namespace FOSSBilling\Core\Container {
+    interface InjectionAwareInterface {
+        public function setDi(\Pimple\Container|null $di): void;
+        public function getDi(): ?\Pimple\Container;
+    }
+}
+namespace FOSSBilling\Core\Api {
+    abstract class AbstractApi {
+        protected $di = null;
+        protected $service = null;
+        public function setDi($di): void { $this->di = $di; }
+        public function getDi(): ?\Pimple\Container { return $this->di instanceof \Pimple\Container ? $this->di : null; }
+        public function setService($service): void { $this->service = $service; }
+        public function getService() { return $this->service; }
+    }
+}
+namespace FOSSBilling\Core\System {
+    final class Config {
+        public static function getProperty(string $key, $default = null) {
+            $map = [
+                'info.salt' => 'fb20-core-salt-secret',
+                'url' => 'https://v2.billing.example/',
+                'i18n.locale' => 'es_ES',
+            ];
+            return $map[$key] ?? $default;
+        }
+    }
+}
+namespace FOSSBilling\Core\Payment\Exception {
+    class RetryableCallbackException extends \Payment_Exception {}
+}
+namespace FOSSBilling {
+    class InformationException extends \Exception {}
+}
+namespace Symfony\Component\EventDispatcher\Attribute {
+    #[\Attribute(\Attribute::TARGET_METHOD | \Attribute::IS_REPEATABLE)]
+    class AsEventListener {}
+}
+namespace Symfony\Component\HttpFoundation {
+    class JsonResponse {
+        public array $data;
+        public int $statusCode;
+        public array $headers;
+        public function __construct(array $data = [], int $status = 200, array $headers = []) {
+            $this->data = $data;
+            $this->statusCode = $status;
+            $this->headers = $headers;
+        }
+    }
+}
+namespace Box\Mod\Cron\Event {
+    class AfterAdminCronRunEvent {}
+}
+namespace Box\Mod\Invoice\Entity {
+    class PayGateway {
+        private int $id;
+        private string $config;
+        public function __construct(int $id, string $config) { $this->id = $id; $this->config = $config; }
+        public function getId(): int { return $this->id; }
+        public function getConfig(): string { return $this->config; }
+    }
+    class Invoice {
+        public int $id;
+        public string $status = 'unpaid';
+        public bool $issued = false;
+        public string $total = '88.50';
+        public string $currency = 'USD';
+        public object $client;
+        public PayGateway $gateway;
+        public function __construct(int $id, object $client, PayGateway $gw) {
+            $this->id = $id;
+            $this->client = $client;
+            $this->gateway = $gw;
+        }
+        public function getId(): int { return $this->id; }
+        public function getStatus(): string { return $this->status; }
+        public function setStatus(string $s): void { $this->status = $s; }
+        public function isIssued(): bool { return $this->issued; }
+        public function getTotal(): string { return $this->total; }
+        public function getCurrency(): string { return $this->currency; }
+        public function getClient(): object { return $this->client; }
+        public function getGateway(): PayGateway { return $this->gateway; }
+    }
+    class Transaction {
+        public ?int $id = null;
+        public ?Invoice $invoice = null;
+        public ?PayGateway $gateway = null;
+        public string $txnId = '';
+        public string $status = '';
+        public float $amount = 0.0;
+        public function getId(): ?int { return $this->id; }
+        public function setInvoice(Invoice $inv): void { $this->invoice = $inv; }
+        public function setGateway(PayGateway $gw): void { $this->gateway = $gw; }
+        public function setTxnId(string $id): void { $this->txnId = $id; }
+        public function setStatus(string $s): void { $this->status = $s; }
+        public function setAmount(float $a): void { $this->amount = $a; }
+        public function setCurrency(string $c): void {}
+        public function setTxnStatus(string $s): void {}
+        public function setType(string $t): void {}
+        public function setValidateIpn(bool $v): void {}
+        public function setCreatedAt(\DateTimeImmutable $d): void {}
+        public function setUpdatedAt(\DateTimeImmutable $d): void {}
+    }
+}
+namespace {
+    class Payment_Exception extends \Exception {
+        public function __construct(string $message = '', ?array $variables = null, int $code = 0) { parent::__construct($message, $code); }
+    }
+    abstract class Payment_AdapterAbstract {
+        protected $config = [];
+        public function __construct($config) {
+            throw new \Payment_Exception('Return URL for the payment gateway was not set', [], 6001);
+        }
+    }
+
+    $root = $argv[1];
+    require_once $root . '/modules/Paymos/Service.php';
+    require_once $root . '/modules/Paymos/Controller/Admin.php';
+    require_once $root . '/modules/Paymos/Api/Admin.php';
+    require_once $root . '/modules/Paymos/Api/Guest.php';
+    require_once $root . '/library/Payment/Adapter/Paymos/Paymos.php';
+
+    // Bug #3: Core\Api\AbstractApi inheritance
+    $admin = new \Box\Mod\Paymos\Api\Admin();
+    $guest = new \Box\Mod\Paymos\Api\Guest();
+    if (!($admin instanceof \FOSSBilling\Core\Api\AbstractApi) || !($guest instanceof \FOSSBilling\Core\Api\AbstractApi)) {
+        exit(21);
+    }
+
+    // Bug #4: Core\System\Config + fossbilling_locale cookie precedence over BBLANG
+    if (\PaymosFossBilling\CredentialStore::extractSaltFromDi([]) !== 'fb20-core-salt-secret') { exit(22); }
+    if (\Box\Mod\Paymos\Service::resolveStoreUrl([]) !== 'https://v2.billing.example') { exit(23); }
+    if (\PaymosFossBilling\Translation::resolveLocale(null, []) !== 'es') { exit(24); }
+    $_COOKIE['BBLANG'] = 'de_DE';
+    $_COOKIE['fossbilling_locale'] = 'tr_TR';
+    if (\PaymosFossBilling\Translation::resolveLocale(null, []) !== 'tr') { exit(25); }
+    unset($_COOKIE['BBLANG'], $_COOKIE['fossbilling_locale']);
+
+    // Bug #7: #[AsEventListener] onCronRun(AfterAdminCronRunEvent)
+    $refCron = new \ReflectionMethod(\Box\Mod\Paymos\Service::class, 'onCronRun');
+    $attrs = $refCron->getAttributes(\Symfony\Component\EventDispatcher\Attribute\AsEventListener::class);
+    $cronParams = $refCron->getParameters();
+    if (count($attrs) !== 1 || !($cronParams[0]->getType() instanceof \ReflectionNamedType)
+        || $cronParams[0]->getType()->getName() !== 'Box\\Mod\\Cron\\Event\\AfterAdminCronRunEvent'
+    ) {
+        exit(26);
+    }
+
+    // Bug #10: Doctrine-only (NO $di['db']!) settlement + readGatewaySettings + balanceHasCredit + isIssued/issueInvoice
+    $gwEntity = new \Box\Mod\Invoice\Entity\PayGateway(14, json_encode(['mode' => 'live', 'button_text' => 'Pay 2.0']));
+    $clientEntity = new class { public function getId(): int { return 55; } };
+    $invoiceEntity = new \Box\Mod\Invoice\Entity\Invoice(777, $clientEntity, $gwEntity);
+
+    $emState = new \stdClass();
+    $emState->persistedTx = null;
+    $emState->balanceRows = [];
+    $emState->issuedCalled = false;
+    $emState->fundsCalls = [];
+
+    $em = new class($invoiceEntity, $clientEntity, $gwEntity, $emState) {
+        private object $inv;
+        private object $cli;
+        private object $gw;
+        private \stdClass $st;
+        public function __construct(object $i, object $c, object $g, \stdClass $s) {
+            $this->inv = $i; $this->cli = $c; $this->gw = $g; $this->st = $s;
+        }
+        public function find(string $cls, int $id): ?object {
+            if ($cls === 'Box\\Mod\\Invoice\\Entity\\Invoice' && $id === 777) { return $this->inv; }
+            if ($cls === 'Box\\Mod\\Client\\Entity\\Client' && $id === 55) { return $this->cli; }
+            if ($cls === 'Box\\Mod\\Invoice\\Entity\\Transaction' && $this->st->persistedTx !== null && $this->st->persistedTx->getId() === $id) {
+                return $this->st->persistedTx;
+            }
+            return null;
+        }
+        public function getRepository(string $cls): object {
+            $gw = $this->gw;
+            return new class($gw) {
+                private object $gw;
+                public function __construct(object $g) { $this->gw = $g; }
+                public function findOneBy(array $c): ?object { return ($c['gateway'] ?? '') === 'Paymos' ? $this->gw : null; }
+            };
+        }
+        public function getConnection(): object {
+            $st = $this->st;
+            return new class($st) {
+                private \stdClass $st;
+                public function __construct(\stdClass $s) { $this->st = $s; }
+                public function fetchOne(string $sql, array $params = []) {
+                    if (str_contains($sql, 'client_balance')) {
+                        foreach ($this->st->balanceRows as $row) {
+                            if ((int) $row['client_id'] === (int) $params[0] && $row['type'] === $params[1] && $row['rel_id'] === (string) $params[2]) {
+                                return 1;
+                            }
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+            };
+        }
+        public function persist(object $entity): void {
+            if ($entity instanceof \Box\Mod\Invoice\Entity\Transaction) {
+                if ($entity->id === null) { $entity->id = 301; }
+                $this->st->persistedTx = $entity;
+            }
+        }
+        public function flush(): void {}
+    };
+
+    $di20 = new \Pimple\Container([
+        'em' => $em,
+        'mod_service' => static function (string $name) use ($emState): object {
+            if ($name === 'client') {
+                return new class($emState) {
+                    private \stdClass $st;
+                    public function __construct(\stdClass $s) { $this->st = $s; }
+                    public function addFunds(object $client, string $amount, string $desc, array $data): void {
+                        $this->st->fundsCalls[] = $data;
+                        $this->st->balanceRows[] = ['client_id' => $client->getId(), 'type' => $data['type'], 'rel_id' => $data['rel_id']];
+                    }
+                };
+            }
+            return new class($emState) {
+                private \stdClass $st;
+                public function __construct(\stdClass $s) { $this->st = $s; }
+                public function getTotalWithTax(object $inv): string { return $inv->getTotal(); }
+                public function isInvoiceTypeDeposit(object $inv): bool { return false; }
+                public function issueInvoice(object $inv, array $opts = []): void {
+                    if (($opts['use_credits'] ?? true) !== false) { throw new \RuntimeException('use_credits must be false'); }
+                    $inv->issued = true;
+                    $this->st->issuedCalled = true;
+                }
+                public function payInvoiceWithCredits(object $inv): void {
+                    if (!$inv->isIssued()) { throw new \RuntimeException('Invoice not issued'); }
+                    $inv->setStatus('paid');
+                }
+            };
+        },
+    ]);
+
+    // Service::readGatewaySettings works on Doctrine-only 2.0
+    $gwSettings = \Box\Mod\Paymos\Service::readGatewaySettings($di20);
+    if (($gwSettings['mode'] ?? '') !== 'live' || ($gwSettings['button_text'] ?? '') !== 'Pay 2.0') {
+        exit(27);
+    }
+
+    // Doctrine-only settlement: creates Transaction with setInvoice(), issues invoice via issueInvoice(), marks paid
+    $cbs = \PaymosFossBilling\CallbackProcessor::createFossBillingCallbacks($di20, null, null, static fn (): int => 1760200000);
+    ($cbs['applyPayment'])([
+        'invoice_id' => 777,
+        'client_id' => 55,
+        'amount' => '88.50',
+        'currency' => 'USD',
+        'status' => 'paid',
+        'transaction_id' => '0xtx_fb20_777',
+        'paymos_invoice_id' => 'inv_fb20_777',
+        'external_order_id' => 'fossbilling_777_0',
+    ]);
+    if ($invoiceEntity->getStatus() !== 'paid' || !$emState->issuedCalled) { exit(28); }
+    if ($emState->persistedTx === null || $emState->persistedTx->invoice !== $invoiceEntity || $emState->persistedTx->status !== 'processed') { exit(29); }
+    if (($emState->fundsCalls[0]['type'] ?? '') !== 'transaction' || ($emState->fundsCalls[0]['rel_id'] ?? '') !== '301') { exit(30); }
+
+    // Doctrine-only pending balance recovery detects existing balance row via $em->getConnection() and avoids second addFunds
+    $invoiceEntity->setStatus('unpaid');
+    ($cbs['applyPayment'])([
+        'invoice_id' => 777,
+        'client_id' => 55,
+        'amount' => '88.50',
+        'currency' => 'USD',
+        'status' => 'paid',
+        'transaction_id' => '0xtx_fb20_777',
+        'paymos_invoice_id' => 'inv_fb20_777',
+        'external_order_id' => 'fossbilling_777_0',
+        'funds_credit_state' => 'pending',
+        'funds_credit_tx_record' => '301',
+        'funds_credit_rel_id' => '301',
+        'funds_credit_rel_type' => 'transaction',
+    ]);
+    if (count($emState->fundsCalls) !== 1 || $invoiceEntity->getStatus() !== 'paid') { exit(31); }
+
+    // Bug #17: Api\Guest::webhook() returns JsonResponse, rejects GET with 405, and masks unexpected exceptions
+    $guest->setServerProvider(static fn (): array => ['REQUEST_METHOD' => 'GET']);
+    $getRes = $guest->webhook();
+    if (!($getRes instanceof \Symfony\Component\HttpFoundation\JsonResponse) || $getRes->statusCode !== 405 || ($getRes->headers['Allow'] ?? '') !== 'POST') {
+        exit(32);
+    }
+    $guest->setServerProvider(static fn (): array => ['REQUEST_METHOD' => 'POST']);
+    $guest->setDi(new \Pimple\Container([])); // no PDO -> triggers unexpected exception in resolveProcessor
+    $errRes = $guest->webhook();
+    if (!($errRes instanceof \Symfony\Component\HttpFoundation\JsonResponse) || $errRes->statusCode !== 500 || str_contains((string) ($errRes->data['message'] ?? ''), 'PDO')) {
+        exit(33);
+    }
+
+    // Bug #18: ipn.php throws RetryableCallbackException on 503/409
+    $memDb = new class implements \PaymosFossBilling\DbDriverInterface {
+        public array $tables = [];
+        public array $state = [];
+        public function driverName(): string { return 'memory'; }
+        public function inTransaction(): bool { return false; }
+        public function beginTransaction(): void {}
+        public function commit(): void {}
+        public function rollBack(): void {}
+        public function tableExists(string $t): bool { return !empty($this->tables[$t]); }
+        public function exec(string $sql): void {
+            if (preg_match('/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)/i', $sql, $m) === 1) {
+                $this->tables[$m[1]] = true;
+            }
+        }
+        public function execute(string $sql, array $params = []): int {
+            if (str_contains($sql, 'paymos_webhook_events')) {
+                return 0;
+            }
+            return 1;
+        }
+        public function insertUnique(string $sql, array $params = [], string $c = ''): bool {
+            if (str_starts_with(trim($sql), 'INSERT INTO paymos_module_state')) {
+                $this->state[$params[0]] = $params[1];
+                return true;
+            }
+            return false; // simulate event already in progress -> 409!
+        }
+        public function fetchOne(string $sql, array $params = []): ?array {
+            if (str_contains($sql, 'paymos_module_state')) {
+                return isset($this->state[$params[0]]) ? ['state_value' => $this->state[$params[0]]] : null;
+            }
+            if (str_contains($sql, 'paymos_external_refunds')) {
+                return ['withdrawal_id' => 'wdr_ext_only'];
+            }
+            if (str_contains($sql, 'paymos_webhook_events')) {
+                return ['state' => 'processing', 'expires_at' => 9999999999];
+            }
+            return null;
+        }
+        public function fetchAll(string $sql, array $params = []): array { return []; }
+        public function acquireNamedLock(string $n, int $t = 10): bool { return true; }
+        public function isNamedLockOwned(string $n): bool { return true; }
+        public function releaseNamedLock(string $n): void {}
+    };
+    $cStore = new \PaymosFossBilling\CredentialStore($memDb, 'fb20-core-salt-secret', static fn (): int => 1760200000);
+    $cStore->saveCredentials([
+        'sandbox' => [
+            'base_url' => 'https://api.paymos.io',
+            'api_key' => 'pk_test_fb20_123456',
+            'api_secret' => 'sk_test_fb20_123456',
+            'project_id' => 'prj_fb20_001',
+            'webhook_secret' => 'whsec_fb20_001',
+        ],
+    ]);
+    $paymos = new \Payment_Adapter_Paymos(['mode' => 'sandbox']);
+    $paymos->setDbDriver($memDb);
+    $paymos->setCredentialStore($cStore);
+    $paymos->setClock(static fn (): int => 1760200000);
+    $body = json_encode([
+        'event_id' => 'evt_busy_20',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1760200000,
+        'data' => ['invoice_id' => 'inv_1', 'project_id' => 'prj_fb20_001', 'status' => 'paid', 'is_test' => true],
+    ]);
+    $sig = 't=1760200000,v1=' . hash_hmac('sha256', '1760200000.' . $body, 'whsec_fb20_001');
+    try {
+        $paymos->processTransaction(null, 1, ['http_raw_post_data' => $body, 'server' => ['HTTP_X_WEBHOOK_SIGNATURE' => $sig]], 1);
+        exit(34);
+    } catch (\FOSSBilling\Core\Payment\Exception\RetryableCallbackException $e) {
+        // Expected!
+    }
+
+    // Bug #19: Service::uninstall() throws InformationException when ONLY paymos_external_refunds exists with a row
+    $memDb->tables = ['paymos_external_refunds' => true];
+    $svc20 = new \Box\Mod\Paymos\Service();
+    $svc20->setDbDriver($memDb);
+    try {
+        $svc20->uninstall();
+        exit(35);
+    } catch (\FOSSBilling\InformationException $e) {
+        // Expected!
+    }
+
+    // Bug #7: onCronRun invokes cleanly
+    $svc20->setDi($di20);
+    $svc20->onCronRun(new \Box\Mod\Cron\Event\AfterAdminCronRunEvent());
+
+    echo 'OK_20_MAIN';
+}
+PHP;
+    $tmp = tempnam(sys_get_temp_dir(), 'fb20_probe_');
+    file_put_contents($tmp, "<?php\n" . $probeCode);
+    $out = [];
+    $exit = 0;
+    exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($tmp) . ' ' . escapeshellarg($pluginRoot) . ' 2>&1', $out, $exit);
+    @unlink($tmp);
+    TestRunner::assertEquals(0, $exit, 'FOSSBilling 2.0/main subprocess probe failed: ' . implode("\n", $out));
+    TestRunner::assertEquals('OK_20_MAIN', trim(implode('', $out)));
+});
+
+$runner->test('Audit #15/#19: Real SQLite PDO PdoDbDriver cross-process flock(), transactions, DDL, uninstall cleanup, and strict PG bool parsing', function () use ($pluginRoot): void {
+    // Strict PostgreSQL boolean parsing (never treats 'f'/'false' as truthy!)
+    TestRunner::assertTrue(PdoDbDriver::parsePgBool(true));
+    TestRunner::assertTrue(PdoDbDriver::parsePgBool(1));
+    TestRunner::assertTrue(PdoDbDriver::parsePgBool('1'));
+    TestRunner::assertTrue(PdoDbDriver::parsePgBool('t'));
+    TestRunner::assertTrue(PdoDbDriver::parsePgBool('true'));
+    TestRunner::assertTrue(PdoDbDriver::parsePgBool('TRUE'));
+    TestRunner::assertTrue(!PdoDbDriver::parsePgBool('f'), "PG 'f' must evaluate false");
+    TestRunner::assertTrue(!PdoDbDriver::parsePgBool('false'), "PG 'false' must evaluate false");
+    TestRunner::assertTrue(!PdoDbDriver::parsePgBool(false));
+    TestRunner::assertTrue(!PdoDbDriver::parsePgBool(0));
+    TestRunner::assertTrue(!PdoDbDriver::parsePgBool('0'));
+    TestRunner::assertTrue(!PdoDbDriver::parsePgBool(null));
+    TestRunner::assertTrue(!PdoDbDriver::parsePgBool(''));
+
+    $sqliteExtArg = in_array('sqlite', \PDO::getAvailableDrivers(), true) ? '' : '-d extension=pdo_sqlite ';
+    $sqliteTestScript = <<<'PHP'
+<?php
+declare(strict_types=1);
+
+$root = $argv[1];
+$dbPath = $argv[2];
+$mode = $argv[3] ?? 'main';
+
+require_once $root . '/modules/Paymos/src/Autoloader.php';
+\PaymosFossBilling\Autoloader::register();
+
+use Box\Mod\Paymos\Service;
+use PaymosFossBilling\CredentialStore;
+use PaymosFossBilling\PdoDbDriver;
+use PaymosFossBilling\PdoEventStore;
+use PaymosFossBilling\RefundIntentStore;
+use PaymosFossBilling\SnapshotStore;
+
+if (!in_array('sqlite', \PDO::getAvailableDrivers(), true)) {
+    fwrite(STDERR, "pdo_sqlite driver unavailable\n");
+    exit(2);
+}
+
+$pdo = new \PDO('sqlite:' . $dbPath);
+$driver = new PdoDbDriver($pdo);
+
+if ($mode === 'hold-lock') {
+    $lockName = $argv[4];
+    $readyFile = $argv[5];
+    $releaseFile = $argv[6];
+    if (!$driver->acquireNamedLock($lockName, 2)) {
+        fwrite(STDERR, "holder failed to acquire lock\n");
+        exit(10);
+    }
+    file_put_contents($readyFile, 'LOCKED');
+    $deadline = microtime(true) + 10.0;
+    while (!is_file($releaseFile) && microtime(true) < $deadline) {
+        usleep(25_000);
+    }
+    $driver->releaseNamedLock($lockName);
+    exit(0);
+}
+
+// 1. Real SQLite schema creation + transactions + insertUnique conflict handling
+$svc = new Service();
+$svc->setDbDriver($driver);
+$svc->install();
+
+foreach ([CredentialStore::TABLE, PdoEventStore::TABLE, SnapshotStore::TABLE, RefundIntentStore::TABLE, RefundIntentStore::EXTERNAL_TABLE] as $tbl) {
+    if (!$driver->tableExists($tbl)) {
+        fwrite(STDERR, "Missing table after install: {$tbl}\n");
+        exit(20);
+    }
+}
+
+$driver->beginTransaction();
+if (!$driver->inTransaction()) { exit(21); }
+$ins1 = $driver->insertUnique('INSERT INTO paymos_module_state (state_key, state_value, updated_at) VALUES (?, ?, ?)', ['k1', 'v1', 100], 'state_key');
+$ins2 = $driver->insertUnique('INSERT INTO paymos_module_state (state_key, state_value, updated_at) VALUES (?, ?, ?)', ['k1', 'v2', 101], 'state_key');
+$driver->commit();
+if ($ins1 !== true || $ins2 !== false || $driver->inTransaction()) { exit(22); }
+
+// 2. Same-process SQLite lock semantics
+$lockName = 'paymos-fossbilling-invoice:4242';
+if (!$driver->acquireNamedLock($lockName, 1) || !$driver->isNamedLockOwned($lockName)) { exit(23); }
+if ($driver->acquireNamedLock($lockName, 0)) { exit(24); }
+$driver->releaseNamedLock($lockName);
+if ($driver->isNamedLockOwned($lockName)) { exit(25); }
+
+// 3. REAL cross-process flock() contention on the same SQLite DB file
+$readyFile = $dbPath . '.ready';
+$releaseFile = $dbPath . '.release';
+@unlink($readyFile);
+@unlink($releaseFile);
+
+$extArg = ($argv[4] ?? '') === 'ext' ? ['-d', 'extension=pdo_sqlite'] : [];
+$cmd = array_merge([PHP_BINARY], $extArg, [__FILE__, $root, $dbPath, 'hold-lock', $lockName, $readyFile, $releaseFile]);
+$descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+$proc = proc_open($cmd, $descriptors, $pipes);
+if (!is_resource($proc)) {
+    fwrite(STDERR, "proc_open failed\n");
+    exit(26);
+}
+fclose($pipes[0]);
+
+$waitDeadline = microtime(true) + 5.0;
+while (!is_file($readyFile) && microtime(true) < $waitDeadline) {
+    usleep(25_000);
+}
+if (!is_file($readyFile)) {
+    $stderr = stream_get_contents($pipes[2]);
+    proc_close($proc);
+    fwrite(STDERR, "holder never became ready: {$stderr}\n");
+    exit(27);
+}
+
+// While child holds flock(), parent MUST fail to acquire with 0s timeout!
+$contended = $driver->acquireNamedLock($lockName, 0);
+file_put_contents($releaseFile, 'GO');
+$stderr = stream_get_contents($pipes[2]);
+fclose($pipes[1]);
+fclose($pipes[2]);
+$childExit = proc_close($proc);
+@unlink($readyFile);
+@unlink($releaseFile);
+
+if ($childExit !== 0) {
+    fwrite(STDERR, "holder exited {$childExit}: {$stderr}\n");
+    exit(28);
+}
+if ($contended !== false) {
+    fwrite(STDERR, "Parent acquired SQLite lock while child process still held flock()!\n");
+    exit(29);
+}
+
+// After child exits and releases flock(), parent MUST acquire cleanly!
+if (!$driver->acquireNamedLock($lockName, 2)) {
+    fwrite(STDERR, "Parent failed to acquire SQLite lock after child released it\n");
+    exit(30);
+}
+$driver->releaseNamedLock($lockName);
+
+// 4. Bug #19: Clean uninstall drops all 5 tables on real SQLite
+$svc->uninstall();
+foreach ([CredentialStore::TABLE, PdoEventStore::TABLE, SnapshotStore::TABLE, RefundIntentStore::TABLE, RefundIntentStore::EXTERNAL_TABLE] as $tbl) {
+    if ($driver->tableExists($tbl)) {
+        fwrite(STDERR, "Table still exists after clean uninstall: {$tbl}\n");
+        exit(31);
+    }
+}
+
+echo 'OK_SQLITE_FLOCK';
+PHP;
+    $tmpScript = tempnam(sys_get_temp_dir(), 'fb_sqlite_');
+    $tmpDb = tempnam(sys_get_temp_dir(), 'fb_sqlitedb_');
+    file_put_contents($tmpScript, $sqliteTestScript);
+    $extMode = $sqliteExtArg !== '' ? 'ext' : 'builtin';
+    $out = [];
+    $exit = 0;
+    exec(
+        escapeshellarg(PHP_BINARY) . ' ' . $sqliteExtArg . escapeshellarg($tmpScript)
+        . ' ' . escapeshellarg($pluginRoot) . ' ' . escapeshellarg($tmpDb) . ' main ' . $extMode . ' 2>&1',
+        $out,
+        $exit
+    );
+    @unlink($tmpScript);
+    @unlink($tmpDb);
+    TestRunner::assertEquals(0, $exit, 'Real SQLite PDO / flock() test failed: ' . implode("\n", $out));
+    TestRunner::assertEquals('OK_SQLITE_FLOCK', trim(implode('', $out)));
+});
+
+$runner->test('Audit #2/#23/#28: Adapter instantiates without gateway URLs, uses relative logo path, and getInvoiceId rejects unauthenticated $_GET', function (): void {
+    // Bug #2: Payment_AdapterAbstract::__construct throws 6001 when URLs are missing; Paymos must NOT call it
+    $adapter = new Payment_Adapter_Paymos(['test_mode' => true]);
+    TestRunner::assertEquals(true, $adapter->getParam('test_mode'));
+
+    // Bug #23: Logo path has no leading slash
+    $cfg = Payment_Adapter_Paymos::getConfig();
+    TestRunner::assertEquals('Paymos/Paymos.png', $cfg['logo']['logo'] ?? null);
+
+    // Bug #28: getInvoiceId must return null on empty raw body even if $_GET['invoice_id'] is set
+    $db = new InMemoryDbDriver();
+    $store = new CredentialStore($db, 'salt-get-inv');
+    $store->saveCredentials(sampleCredentials());
+    $adapter->setDbDriver($db);
+    $adapter->setCredentialStore($store);
+    TestRunner::assertEquals(null, $adapter->getInvoiceId(['get' => ['invoice_id' => '999', 'bb_invoice_id' => '888']]));
+    TestRunner::assertEquals(null, $adapter->getInvoiceId([
+        'http_raw_post_data' => '{"event_id":"e1","data":{"order":{"external_id":"fossbilling_999_0"}}}',
+        'server' => ['HTTP_X_WEBHOOK_SIGNATURE' => 't=1760000000,v1=forged'],
+        'get' => ['invoice_id' => '999'],
+    ]));
+});
+
+$runner->test('Audit #5/#6/#21/#22/#26/#27: Basic API token CSRF bypass, settings_view hydration, fail-closed permissions, login redirect propagation, non-SEF refunds form, decryption_error, XSS-safe Twig', function () use ($pluginRoot): void {
+    $db = new InMemoryDbDriver();
+    $salt = 'salt-admin-audit';
+    $store = new CredentialStore($db, $salt);
+    $store->saveCredentials(sampleCredentials());
+
+    // Bug #5: HTTP Basic Admin API token auth bypasses CSRF (and rejects wrong password when api_token is configured)
+    $prevUser = $_SERVER['PHP_AUTH_USER'] ?? null;
+    $prevPw = $_SERVER['PHP_AUTH_PW'] ?? null;
+    try {
+        $sysService = new class {
+            public function getParamValue(string $k): ?string { return $k === 'api_token' ? 'super-secret-fb-api-token' : null; }
+        };
+        $diApiAuth = [
+            'config' => ['salt' => $salt, 'url' => 'https://billing.example'],
+            'auth' => new class { public function isAdminLoggedIn(): bool { return true; } },
+            'mod_service' => static fn (string $m) => $m === 'system' ? $sysService : null,
+        ];
+        $api = new AdminApi();
+        $api->setDi($diApiAuth);
+        $api->setDbDriver($db);
+        $api->setCredentialStore($store);
+
+        $_SERVER['PHP_AUTH_USER'] = 'admin';
+        $_SERVER['PHP_AUTH_PW'] = 'super-secret-fb-api-token';
+        $saved = $api->settings_save(['mode' => 'live']);
+        TestRunner::assertTrue($saved['saved'] === true, 'HTTP Basic Admin API token must bypass session CSRF');
+
+        $_SERVER['PHP_AUTH_PW'] = 'wrong-api-token';
+        TestRunner::assertThrows(\RuntimeException::class, static fn () => $api->settings_save(['mode' => 'sandbox']), 'paymos_csrf_invalid');
+    } finally {
+        if ($prevUser === null) { unset($_SERVER['PHP_AUTH_USER']); } else { $_SERVER['PHP_AUTH_USER'] = $prevUser; }
+        if ($prevPw === null) { unset($_SERVER['PHP_AUTH_PW']); } else { $_SERVER['PHP_AUTH_PW'] = $prevPw; }
+    }
+
+    // Bug #6: Api\Admin::settings_view() returns full self-hydration model + Twig templates self-hydrate identically
+    $diView = [
+        'config' => ['salt' => $salt, 'url' => 'https://billing.example/sub'],
+        'auth' => new class { public function isAdminLoggedIn(): bool { return true; } },
+        'session' => new class { public function get(string $k) { return $k === 'csrf_token' ? 'tok-view-1' : null; } },
+    ];
+    $apiView = new AdminApi();
+    $apiView->setDi($diView);
+    $apiView->setDbDriver($db);
+    $apiView->setCredentialStore($store);
+    $view = $apiView->settings_view(['locale' => 'ru']);
+    TestRunner::assertTrue($view['status']['connected'] === true);
+    TestRunner::assertTrue($view['status']['decryption_error'] === false);
+    TestRunner::assertEquals('tok-view-1', $view['csrf_token']);
+    TestRunner::assertEquals('ru', $view['locale']);
+    TestRunner::assertEquals('Настройки Paymos', $view['labels']['settings_title']);
+    TestRunner::assertEquals('/sub/index.php?_url=/api/admin/paymos/connect_start', $view['api_connect_start']);
+
+    // Bug #26: ConnectHandler::status() exposes decryption_error=true when stored credentials fail to decrypt (salt changed)
+    $wrongSaltStore = new CredentialStore($db, 'rotated-wrong-salt');
+    TestRunner::assertTrue($wrongSaltStore->hasStoredCredentials());
+    TestRunner::assertTrue($wrongSaltStore->hasDecryptionError());
+    TestRunner::assertTrue(!$wrongSaltStore->isConnected());
+    $brokenStatus = (new ConnectHandler($wrongSaltStore))->status('https://billing.example');
+    TestRunner::assertTrue($brokenStatus['connected'] === false);
+    TestRunner::assertTrue($brokenStatus['decryption_error'] === true);
+
+    // Bug #22: Api\Admin::authorize() fails closed when staffService->hasPermission() throws
+    $throwingStaff = new class {
+        public function hasPermission(object $admin, string $mod, string $perm): bool {
+            throw new \RuntimeException('DB error while checking permissions');
+        }
+    };
+    $apiPerm = new AdminApi();
+    $apiPerm->setDi([
+        'auth' => new class { public function isAdminLoggedIn(): bool { return true; } },
+        'loggedin_admin' => (object) ['id' => 2],
+        'mod_service' => static fn (string $m) => $m === 'staff' ? $throwingStaff : null,
+    ]);
+    TestRunner::assertThrows(\RuntimeException::class, static fn () => $apiPerm->authorize([], false, 'manage_settings'), 'paymos_admin_permission_denied');
+
+    // Bug #22: Controller\Admin::requireAdminSession() propagates AuthenticationRequiredException (does not swallow login redirect)
+    if (!class_exists('TestAuthenticationRequiredException', false)) {
+        eval('class TestAuthenticationRequiredException extends \Exception {}');
+    }
+    $redirectDi = new class implements \ArrayAccess {
+        public function offsetExists($offset): bool { return $offset === 'is_admin_logged'; }
+        #[\ReturnTypeWillChange]
+        public function offsetGet($offset) { throw new \TestAuthenticationRequiredException('Redirect to /admin/staff/login'); }
+        public function offsetSet($offset, $value): void {}
+        public function offsetUnset($offset): void {}
+    };
+    $ctrlRedirect = new AdminController();
+    $ctrlRedirect->setDi($redirectDi);
+    $renderNoop = new class { public function render(string $t, array $v): array { return $v; } };
+    TestRunner::assertThrows(\TestAuthenticationRequiredException::class, static fn () => $ctrlRedirect->get_index($renderNoop));
+
+    // Bug #21: Non-SEF adminLink splits into form action + hidden _url input
+    $ctrlNonSef = new AdminController();
+    $ctrlNonSef->setDi([
+        'is_admin_logged' => true,
+        'url' => new class {
+            public function adminLink(string $p): string { return 'https://shop.example/billing/index.php?_url=/admin/' . ltrim($p, '/'); }
+            public function link(string $p): string { return 'https://shop.example/billing/index.php?_url=/' . ltrim($p, '/'); }
+        },
+    ]);
+    $refundVars = $ctrlNonSef->get_refunds($renderNoop);
+    TestRunner::assertEquals('https://shop.example/billing/index.php', $refundVars['refunds_form_action']);
+    TestRunner::assertEquals('/admin/paymos/refunds', $refundVars['refunds_form_url_param']);
+
+    // Bug #6, #21, #26, #27: Twig template assertions (both html_admin/ and templates/admin/ identical, zero |json_encode|raw, self-hydrating, non-SEF hidden _url)
+    foreach (['mod_paymos_settings.html.twig', 'mod_paymos_refunds.html.twig'] as $tpl) {
+        $legacy = (string) file_get_contents($pluginRoot . '/modules/Paymos/html_admin/' . $tpl);
+        $modern = (string) file_get_contents($pluginRoot . '/modules/Paymos/templates/admin/' . $tpl);
+        TestRunner::assertEquals($legacy, $modern, 'Template pair must stay byte-identical: ' . $tpl);
+        TestRunner::assertNotContains('|json_encode|raw', $legacy, $tpl . ' must not use raw |json_encode|raw in <script>');
+        TestRunner::assertNotContains('{{ ', substr($legacy, (int) strpos($legacy, '<script>')), $tpl . ' <script> must not interpolate raw Twig expressions');
+    }
+    $settingsTpl = (string) file_get_contents($pluginRoot . '/modules/Paymos/html_admin/mod_paymos_settings.html.twig');
+    TestRunner::assertContains('admin.paymos_settings_view', $settingsTpl);
+    TestRunner::assertContains('paymos-decryption-error', $settingsTpl);
+    $refundsTpl = (string) file_get_contents($pluginRoot . '/modules/Paymos/html_admin/mod_paymos_refunds.html.twig');
+    TestRunner::assertContains('name="_url"', $refundsTpl);
+    TestRunner::assertContains('action="{{ refunds_action }}"', $refundsTpl);
+});
+
+$runner->test('Audit #11/#12/#18/#20: Collision-free client_balance rel_id, CheckoutService guards & CAS bind, CallbackProcessor 503/409 mapping, anchor payment link', function (): void {
+    $db = new InMemoryDbDriver();
+    $now = 1760300000;
+    $clock = static fn (): int => $now;
+    $credStore = new CredentialStore($db, 'salt-audit-11-12', $clock);
+    $credStore->saveCredentials(sampleCredentials());
+    $config = Config::fromCredentialStore($credStore, ['mode' => 'sandbox']);
+    $snapshots = new SnapshotStore($db, $clock);
+
+    // Bug #20: renderPaymentHtml preserves query parameters using an anchor link (not <form method="get">)
+    $html = CheckoutService::renderPaymentHtml('https://checkout.paymos.io/inv/123?token=abc&lang=de', 'Pay Now', 'en');
+    TestRunner::assertNotContains('<form', $html, 'renderPaymentHtml must not use <form method="get"> which strips query params');
+    TestRunner::assertContains('<a href="https://checkout.paymos.io/inv/123?token=abc&amp;lang=de"', $html);
+    TestRunner::assertContains('rel="noopener noreferrer"', $html);
+
+    // Bug #12: Reject non-unpaid invoice statuses in CheckoutService::createCheckout()
+    $transport = new QueueTransport();
+    $checkout = new CheckoutService($config, $snapshots, static fn (Config $c, ?string $e): Client => new Client($c->clientConfig($e), $transport), null, $clock);
+    foreach (['paid', 'refunded', 'canceled', 'cancelled'] as $badStatus) {
+        TestRunner::assertThrows(\InvalidArgumentException::class, static fn () => $checkout->createCheckout([
+            'id' => 1200, 'status' => $badStatus, 'total' => '50.00', 'currency' => 'USD',
+        ]), 'Only unpaid');
+    }
+
+    // Bug #12: Prefer balance_due when present + aligned with CallbackProcessor
+    $transport->enqueue(201, [
+        'invoice_id' => 'inv_due_1201',
+        'payment_url' => 'https://checkout.paymos.io/inv_due_1201',
+        'status' => 'awaiting_client',
+        'expires_at' => $now + 1800,
+    ]);
+    $dueCheckout = $checkout->createCheckout([
+        'id' => 1201, 'status' => 'unpaid', 'total' => '100.00', 'balance_due' => '70.00', 'currency' => 'USD',
+    ]);
+    TestRunner::assertEquals('70', $dueCheckout['amount'], 'CheckoutService must use balance_due when present');
+
+    // Bug #12: withInvoiceLock rejects concurrent checkout on busy invoice
+    $db->forceLockBusy['paymos-fossbilling-invoice:1202'] = true;
+    TestRunner::assertThrows(\Paymos\Exception\EventInProgressException::class, static fn () => $checkout->createCheckout([
+        'id' => 1202, 'status' => 'unpaid', 'total' => '25.00', 'currency' => 'USD',
+    ]));
+    unset($db->forceLockBusy['paymos-fossbilling-invoice:1202']);
+
+    // Bug #12: bindCreatedSnapshot conditional CAS never overwrites already settled snapshot or payload_meta/paid_late_noted
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_1203_0',
+        'paymos_invoice_id' => 'inv_settled_1203',
+        'platform_ref' => '1203',
+        'amount' => '30',
+        'invoice_total' => '30',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_settled_1203',
+        'transaction_id' => '0xreal_tx_1203',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'payload_meta' => '{"funds_credit":{"state":"credited"}}',
+        'created_at' => $now,
+        'updated_at' => $now,
+    ]);
+    $casResult = $snapshots->bindCreatedSnapshot('fossbilling_1203_0', 'inv_stale', 'https://checkout.paymos.io/stale', 'created', $now + 1000);
+    TestRunner::assertTrue($casResult === false, 'CAS bind must refuse to overwrite settled snapshot');
+    $reloaded1203 = $snapshots->findByExternalOrderId('fossbilling_1203_0');
+    TestRunner::assertEquals('paid', $reloaded1203['final_status']);
+    TestRunner::assertEquals('0xreal_tx_1203', $reloaded1203['transaction_id']);
+    TestRunner::assertEquals('{"funds_credit":{"state":"credited"}}', $reloaded1203['payload_meta']);
+
+    // Bug #11: Unrelated (type='transaction', rel_id='<invoice_id>') row MUST NOT cause false-positive credit skip!
+    $bean11 = (object) ['id' => 1210, 'client_id' => 61, 'status' => 'unpaid', 'approved' => 1, 'total' => '33.00', 'balance_due' => '33.00', 'currency' => 'USD', 'notes' => ''];
+    $host11 = auditFossBillingHost($bean11, (object) ['id' => 61]);
+    // Pre-existing unrelated transaction row whose ID happens to equal invoice_id 1210!
+    $host11['state']->ledger[] = ['client_id' => 61, 'type' => 'transaction', 'rel_id' => '1210', 'amount' => '9.99'];
+    $refNoTx = CallbackProcessor::formatClientBalanceRef('', ['invoice_id' => 1210, 'external_order_id' => 'fossbilling_1210_0'], '0xhash');
+    TestRunner::assertEquals('Paymos', $refNoTx['type']);
+    TestRunner::assertTrue(str_starts_with($refNoTx['rel_id'], 'pm_') && strlen($refNoTx['rel_id']) <= 20);
+    TestRunner::assertTrue($refNoTx['rel_id'] !== '1210', 'Fallback rel_id must never equal bare invoice_id');
+
+    $cbs11 = CallbackProcessor::createFossBillingCallbacks($host11['di'], null, null, $clock);
+    $snapshots->save(auditSnapshotRow(1210, 'inv_b11_1210', '33', $now));
+    // Simulate prior pending attempt for this Paymos external_order_id (no Transaction row yet)
+    $snapshots->recordFundsCredit('fossbilling_1210_0', SnapshotStore::FUNDS_CREDIT_PENDING, '', $refNoTx['rel_id'], 'Paymos');
+    $verified11 = auditVerifiedInvoice(1210, 'inv_b11_1210', '33');
+    $body11 = auditWebhookBody('evt_b11_1210', 'invoice.paid', $verified11, $now);
+    $transport->enqueue(200, $verified11);
+    $proc11 = new CallbackProcessor(
+        Config::forWebhooks($credStore), new PdoEventStore($db, $clock), $snapshots,
+        $cbs11['loadInvoice'], $cbs11['applyPayment'], $cbs11['addNote'],
+        static fn (string $e): Client => new Client($config->clientConfig($e), $transport), null, $clock
+    );
+    $res11 = $proc11->handle($body11, signWebhook('whsec_sandbox_fossbilling_secret_001', $body11, $now), $now);
+    TestRunner::assertEquals(200, $res11['http_status']);
+    TestRunner::assertEquals(['33'], $host11['state']->funds, 'Unrelated transaction#1210 must NOT suppress addFunds() for invoice#1210');
+    TestRunner::assertEquals('paid', $bean11->status);
+
+    // Bug #18: Transient upstream 503/429 & cURL network errors return HTTP 503; lock/write conflicts return HTTP 409
+    $snapshots->save(auditSnapshotRow(1211, 'inv_b18_1211', '20', $now));
+    $verified18 = auditVerifiedInvoice(1211, 'inv_b18_1211', '20');
+    $body18 = auditWebhookBody('evt_b18_1211', 'invoice.paid', $verified18, $now);
+    $sig18 = signWebhook('whsec_sandbox_fossbilling_secret_001', $body18, $now);
+    $transport->enqueue(503, ['type' => 'about:blank', 'title' => 'Unavailable', 'status' => 503, 'detail' => 'Down', 'code' => 'unavailable']);
+    $res503 = $proc11->handle($body18, $sig18, $now);
+    TestRunner::assertEquals(503, $res503['http_status'], 'Upstream 503 ApiException must map to HTTP 503');
+
+    $transport->enqueue(429, ['type' => 'about:blank', 'title' => 'Rate Limited', 'status' => 429, 'detail' => 'Slow down', 'code' => 'rate_limited']);
+    $res429 = $proc11->handle($body18, $sig18, $now);
+    TestRunner::assertEquals(503, $res429['http_status'], 'Upstream 429 ApiException must map to HTTP 503');
+
+    $conflictProc = new CallbackProcessor(
+        Config::forWebhooks($credStore), new PdoEventStore($db, $clock), $snapshots,
+        static fn (int $id): array => ['id' => $id, 'amount' => '20', 'currency' => 'USD', 'paid' => false],
+        static function (): void { throw new \RuntimeException('refund_store_write_conflict'); },
+        static function (): void {},
+        static fn (string $e): Client => new Client($config->clientConfig($e), $transport), null, $clock
+    );
+    $transport->enqueue(200, $verified18);
+    $res409 = $conflictProc->handle($body18, $sig18, $now);
+    TestRunner::assertEquals(409, $res409['http_status'], 'Write conflict must map to HTTP 409');
+});
+
+$runner->test('Audit #16/#19/#24/#25/#26/#28: ISO 4217 0/2/3-decimal refunds, uninstall external guard, UTF-8 button_text, README 1.12.0, panel() throttle, GUID staging dir', function () use ($pluginRoot): void {
+    // Bug #16: ISO 4217 currency precision (0 for JPY/KRW/VND, 3 for KWD/BHD/JOD/OMR/TND, 2 default)
+    TestRunner::assertEquals(0, RefundAdapter::currencyMinorUnits('JPY'));
+    TestRunner::assertEquals(0, RefundAdapter::currencyMinorUnits('KRW'));
+    TestRunner::assertEquals(0, RefundAdapter::currencyMinorUnits('VND'));
+    TestRunner::assertEquals(3, RefundAdapter::currencyMinorUnits('KWD'));
+    TestRunner::assertEquals(3, RefundAdapter::currencyMinorUnits('BHD'));
+    TestRunner::assertEquals(3, RefundAdapter::currencyMinorUnits('TND'));
+    TestRunner::assertEquals(2, RefundAdapter::currencyMinorUnits('USD'));
+
+    $db = new InMemoryDbDriver();
+    $now = 1760400000;
+    $clock = static function () use (&$now): int { return $now; };
+    $credStore = new CredentialStore($db, 'salt-iso4217', $clock);
+    $credStore->saveCredentials(sampleCredentials(true, true));
+    $snapshots = new SnapshotStore($db, $clock);
+    $refundStore = new RefundIntentStore($db, $clock);
+
+    // Seed KWD (3 decimals: 12.345 -> minor 12345) and JPY (0 decimals: 1500 -> minor 1500)
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_1601_0', 'paymos_invoice_id' => 'inv_kwd_1601', 'platform_ref' => '1601',
+        'client_id' => '1', 'amount' => '12.345', 'invoice_total' => '12.345', 'currency' => 'KWD',
+        'environment' => 'sandbox', 'project_id' => 'prj_sandbox_fossbilling_001', 'payment_url' => 'https://checkout.paymos.io/inv_kwd_1601',
+        'transaction_id' => '0xtx_kwd', 'status' => 'paid', 'final_status' => 'paid', 'renewal_attempt' => 0, 'created_at' => $now, 'updated_at' => $now,
+    ]);
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_1602_0', 'paymos_invoice_id' => 'inv_jpy_1602', 'platform_ref' => '1602',
+        'client_id' => '1', 'amount' => '1500', 'invoice_total' => '1500', 'currency' => 'JPY',
+        'environment' => 'sandbox', 'project_id' => 'prj_sandbox_fossbilling_001', 'payment_url' => 'https://checkout.paymos.io/inv_jpy_1602',
+        'transaction_id' => '0xtx_jpy', 'status' => 'paid', 'final_status' => 'paid', 'renewal_attempt' => 0, 'created_at' => $now, 'updated_at' => $now,
+    ]);
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_1603_0', 'paymos_invoice_id' => 'inv_jpy_bad_1603', 'platform_ref' => '1603',
+        'client_id' => '1', 'amount' => '1500.5', 'invoice_total' => '1500.5', 'currency' => 'JPY',
+        'environment' => 'sandbox', 'project_id' => 'prj_sandbox_fossbilling_001', 'payment_url' => 'https://checkout.paymos.io/inv_jpy_bad_1603',
+        'transaction_id' => '0xtx_jpy_bad', 'status' => 'paid', 'final_status' => 'paid', 'renewal_attempt' => 0, 'created_at' => $now, 'updated_at' => $now,
+    ]);
+
+    $nativeRows = [
+        1601 => ['id' => 1601, 'status' => 'paid', 'total' => '12.345', 'currency' => 'KWD', 'client_id' => '1'],
+        1602 => ['id' => 1602, 'status' => 'paid', 'total' => '1500', 'currency' => 'JPY', 'client_id' => '1'],
+        1603 => ['id' => 1603, 'status' => 'paid', 'total' => '1500.5', 'currency' => 'JPY', 'client_id' => '1'],
+    ];
+    $native16 = static function (string $cmd, array $in) use ($nativeRows, $snapshots): array {
+        if ($cmd === 'snapshot') {
+            $id = (int) $in['invoice_id'];
+            return ['invoice' => $nativeRows[$id], 'mapping' => $snapshots->findLatestByPlatformRef((string) $id)];
+        }
+        return ['found' => false];
+    };
+    $discoverCalls = 0;
+    $t16 = new class($discoverCalls) implements TransportInterface {
+        public int $discoverCalls;
+        public array $extByWdr = [];
+        public function __construct(int &$d) { $this->discoverCalls = &$d; }
+        public function request($method, $url, array $headers, $body, $timeoutSeconds) {
+            if ($method === 'GET' && str_contains($url, '/v1/refunds?')) {
+                $this->discoverCalls++;
+                return new HttpResponse(200, json_encode(['items' => [], 'next_cursor' => null]), []);
+            }
+            if ($method === 'GET' && str_contains($url, '/v1/invoices/inv_kwd_1601')) {
+                return new HttpResponse(200, json_encode([
+                    'invoice_id' => 'inv_kwd_1601', 'project_id' => 'prj_sandbox_fossbilling_001', 'status' => 'paid', 'is_test' => true,
+                    'order' => ['external_id' => 'fossbilling_1601_0', 'amount' => '12.345', 'currency' => 'KWD'],
+                    'refund_summary' => ['can_refund_full' => true, 'can_refund_overpayment' => false, 'full_refund_amount' => '40'],
+                ]), []);
+            }
+            if ($method === 'GET' && str_contains($url, '/v1/invoices/inv_jpy_1602')) {
+                return new HttpResponse(200, json_encode([
+                    'invoice_id' => 'inv_jpy_1602', 'project_id' => 'prj_sandbox_fossbilling_001', 'status' => 'paid', 'is_test' => true,
+                    'order' => ['external_id' => 'fossbilling_1602_0', 'amount' => '1500', 'currency' => 'JPY'],
+                    'refund_summary' => ['can_refund_full' => true, 'can_refund_overpayment' => false, 'full_refund_amount' => '10'],
+                ]), []);
+            }
+            if ($method === 'POST' && str_ends_with($url, '/v1/refunds')) {
+                $dec = json_decode((string) $body, true);
+                $wdr = 'wdr_' . $dec['invoice_id'];
+                $this->extByWdr[$wdr] = [$dec['invoice_id'], $dec['external_order_id']];
+                return new HttpResponse(201, json_encode(['withdrawal_id' => $wdr, 'status' => 'signed']), []);
+            }
+            if ($method === 'GET' && preg_match('#/v1/refunds/(wdr_[^?]+)#', $url, $m)) {
+                [$invId, $extId] = $this->extByWdr[$m[1]];
+                return new HttpResponse(200, json_encode([
+                    'withdrawal_id' => $m[1], 'invoice_id' => $invId, 'project_id' => 'prj_sandbox_fossbilling_001',
+                    'mode' => 'full', 'external_order_id' => $extId, 'status' => 'signed',
+                    'amount' => '10', 'currency' => 'USDT', 'network' => 'TRON',
+                    'first_sender' => 'TSender', 'destination_address' => 'TSender', 'is_test' => true,
+                ]), []);
+            }
+            throw new \RuntimeException("Unexpected t16 call: {$method} {$url}");
+        }
+    };
+    $ra16 = new RefundAdapter(
+        $credStore, $snapshots, $refundStore, $native16,
+        static fn (string $e): Client => new Client(Config::forWebhooks($credStore)->clientConfig($e), $t16),
+        static function (): void {}, $clock
+    );
+    $kwdIntent = $ra16->submit(['invoice_id' => 1601, 'mode' => 'full', 'request_token' => RefundIntentStore::uuid()]);
+    TestRunner::assertEquals('12345', $kwdIntent->fullDraft()['amount_minor'], 'KWD 12.345 must scale to 12345 minor units');
+    $jpyIntent = $ra16->submit(['invoice_id' => 1602, 'mode' => 'full', 'request_token' => RefundIntentStore::uuid()]);
+    TestRunner::assertEquals('1500', $jpyIntent->fullDraft()['amount_minor'], 'JPY 1500 must scale to 1500 minor units (not 150000)');
+    TestRunner::assertThrows(\RuntimeException::class, static fn () => $ra16->submit([
+        'invoice_id' => 1603, 'mode' => 'full', 'request_token' => RefundIntentStore::uuid(),
+    ]), 'refund_native_precision_invalid');
+
+    // Bug #26: panel() throttles discoverExternal() within 60s and runs again after 60s
+    $beforePanel = $discoverCalls;
+    $ra16->panel(1601, 'en');
+    TestRunner::assertEquals($beforePanel + 1, $discoverCalls, 'First panel() call runs discovery');
+    $ra16->panel(1602, 'en');
+    TestRunner::assertEquals($beforePanel + 1, $discoverCalls, 'Second panel() within 60s must be throttled');
+    $now += 61;
+    $ra16->panel(1602, 'en');
+    TestRunner::assertEquals($beforePanel + 2, $discoverCalls, 'panel() after 60s runs discovery again');
+
+    // Bug #24: CredentialStore::saveSettings() validates UTF-8 character count (not byte length)
+    $cyrillic100 = str_repeat('Ж', 100); // 200 UTF-8 bytes, 100 characters
+    TestRunner::assertTrue(strlen($cyrillic100) === 200);
+    $credStore->saveSettings(['mode' => 'sandbox', 'button_text' => $cyrillic100]);
+    TestRunner::assertEquals($cyrillic100, $credStore->loadSettings()['button_text']);
+    $cyrillic121 = str_repeat('Ж', 121);
+    TestRunner::assertThrows(\InvalidArgumentException::class, static fn () => $credStore->saveSettings(['mode' => 'sandbox', 'button_text' => $cyrillic121]), '120 characters');
+
+    // Bug #25: All 6 README files declare paymos/php-sdk >= 1.12.0
+    foreach (['README.md', 'README.de.md', 'README.es.md', 'README.ru.md', 'README.tr.md', 'README.zh-CN.md'] as $readmeFile) {
+        $text = (string) file_get_contents($pluginRoot . '/' . $readmeFile);
+        TestRunner::assertContains('paymos/php-sdk >= 1.12.0', $text, $readmeFile . ' must reference SDK >= 1.12.0');
+        TestRunner::assertNotContains('1.11.0', $text, $readmeFile . ' must not contain stale 1.11.0 floor');
+    }
+
+    // Bug #28: build-fossbilling-plugin.ps1 uses a GUID staging directory and copies docs into modules/Paymos/
+    $buildScriptPath = dirname($pluginRoot, 2) . '/scripts/build-fossbilling-plugin.ps1';
+    if (is_file($buildScriptPath)) {
+        $buildScript = (string) file_get_contents($buildScriptPath);
+        TestRunner::assertContains('NewGuid()', $buildScript, 'build-fossbilling-plugin.ps1 must use unique GUID staging dir');
+        TestRunner::assertContains('modules/Paymos/README.md', $buildScript, 'build-fossbilling-plugin.ps1 must place docs inside modules/Paymos/');
+    }
 });
 
 echo "\nResults: {$runner->passed} passed, {$runner->failed} failed.\n";

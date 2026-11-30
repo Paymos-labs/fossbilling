@@ -103,8 +103,8 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
      */
     public function __construct($config)
     {
-        parent::__construct($config);
-        $this->rawConfig = is_array($config) ? $config : [];
+        $this->config = is_array($config) ? $config : [];
+        $this->rawConfig = $this->config;
     }
 
     /**
@@ -203,7 +203,7 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
             'supports_subscriptions' => false,
             'description' => 'Accept USDT, USDC, USD1, DAI stablecoins and XAUT payments through Paymos. Connect your installation with one click under Extensions -> Paymos (Connect Paymos) to provision Sandbox and Live credentials into encrypted storage and register the fixed webhook endpoint (/index.php?_url=/api/guest/paymos/webhook). Sandbox/Live mode and button text are set on the same page. No manual API keys or webhook secrets are entered here.',
             'logo' => [
-                'logo' => '/Paymos/Paymos.png',
+                'logo' => 'Paymos/Paymos.png',
                 'height' => '50px',
                 'width' => '50px',
             ],
@@ -308,9 +308,9 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
     }
 
     /**
-     * Resolve integer FOSSBilling invoice ID from a verified JSON webhook payload
-     * external_id (`fossbilling_{id}_{renew}` or legacy `fb-{id}-...`), SnapshotStore,
-     * or query parameters.
+     * Resolve integer FOSSBilling invoice ID strictly from a verified JSON webhook payload
+     * external_id (`fossbilling_{id}_{renew}` or legacy `fb-{id}-...`) or SnapshotStore.
+     * Never trusts unauthenticated query parameters.
      *
      * @param mixed $data
      */
@@ -321,55 +321,46 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
         }
 
         $rawBody = CallbackProcessor::extractRawBody($data);
-        if ($rawBody !== '') {
-            try {
-                $config = $this->resolveWebhookConfig();
-                $signatureHeader = $this->extractSignature($data);
-                $noopStore = new class implements EventStoreInterface {
-                    public function remember($eventId, $ttlSeconds)
-                    {
-                        return true;
-                    }
-                };
-                $verified = (new MultiEnvironmentWebhookVerifier($config->webhookSecrets(), $noopStore))
-                    ->process($signatureHeader, $rawBody, $this->now());
-                $event = $verified->event();
-            } catch (\Throwable $e) {
-                return null;
-            }
+        if ($rawBody === '') {
+            return null;
+        }
 
-            $externalId = $event->externalOrderId();
-            if ($externalId !== '') {
-                $parsed = CheckoutService::parseInvoiceIdFromExternalOrderId($externalId);
-                if ($parsed !== null) {
-                    return $parsed;
+        try {
+            $config = $this->resolveWebhookConfig();
+            $signatureHeader = $this->extractSignature($data);
+            $noopStore = new class implements EventStoreInterface {
+                public function remember($eventId, $ttlSeconds)
+                {
+                    return true;
                 }
-            }
+            };
+            $verified = (new MultiEnvironmentWebhookVerifier($config->webhookSecrets(), $noopStore))
+                ->process($signatureHeader, $rawBody, $this->now());
+            $event = $verified->event();
+        } catch (\Throwable $e) {
+            return null;
+        }
 
-            $paymosInvoiceId = $event->invoiceId();
-            if ($paymosInvoiceId !== '') {
-                try {
-                    $snapshot = $this->getSnapshotStore()->findByPaymosInvoiceId($paymosInvoiceId);
-                    if (is_array($snapshot) && is_numeric($snapshot['platform_ref'] ?? null)) {
-                        $refId = (int) $snapshot['platform_ref'];
-                        if ($refId > 0) {
-                            return $refId;
-                        }
-                    }
-                } catch (\Throwable $e) {
-                    // Continue to query parameter fallback below.
-                }
+        $externalId = $event->externalOrderId();
+        if ($externalId !== '') {
+            $parsed = CheckoutService::parseInvoiceIdFromExternalOrderId($externalId);
+            if ($parsed !== null) {
+                return $parsed;
             }
         }
 
-        if (isset($data['get']) && is_array($data['get'])) {
-            foreach (['invoice_id', 'bb_invoice_id'] as $param) {
-                if (isset($data['get'][$param]) && is_numeric($data['get'][$param])) {
-                    $id = (int) $data['get'][$param];
-                    if ($id > 0) {
-                        return $id;
+        $paymosInvoiceId = $event->invoiceId();
+        if ($paymosInvoiceId !== '') {
+            try {
+                $snapshot = $this->getSnapshotStore()->findByPaymosInvoiceId($paymosInvoiceId);
+                if (is_array($snapshot) && is_numeric($snapshot['platform_ref'] ?? null)) {
+                    $refId = (int) $snapshot['platform_ref'];
+                    if ($refId > 0) {
+                        return $refId;
                     }
                 }
+            } catch (\Throwable $e) {
+                return null;
             }
         }
 
@@ -420,11 +411,24 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
         );
 
         $result = $processor->handle($rawBody, $signatureHeader, $this->now());
+        $httpStatus = (int) ($result['http_status'] ?? 500);
         $this->lastWebhookResult = $result;
-        http_response_code((int) ($result['http_status'] ?? 500));
+        http_response_code($httpStatus);
 
-        if ((int) ($result['http_status'] ?? 500) !== 200) {
-            throw new Payment_Exception((string) ($result['message'] ?? 'Webhook processing failed.'));
+        if ($httpStatus !== 200) {
+            $message = (string) ($result['message'] ?? 'Webhook processing failed.');
+            if ($httpStatus === 409 || $httpStatus === 429 || $httpStatus >= 500) {
+                foreach ([
+                    '\\FOSSBilling\\Core\\Payment\\Exception\\RetryableCallbackException',
+                    '\\FOSSBilling\\Payment\\Exception\\RetryableCallbackException',
+                    '\\RetryableCallbackException',
+                ] as $retryableClass) {
+                    if (class_exists($retryableClass)) {
+                        throw new $retryableClass($message);
+                    }
+                }
+            }
+            throw new Payment_Exception($message);
         }
     }
 
@@ -433,30 +437,64 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
      * Submits a full refund through RefundCoordinator and NEVER allows premature accounting
      * debit while the refund is pending/processing/unknown.
      *
-     * @param mixed $invoice
-     * @param mixed $transaction
-     * @param mixed $amount
-     * @param array<string, mixed> $options
-     * @return array<string, mixed>
+     * @param array<string, mixed> $metadata
      * @throws Payment_Exception
      */
-    public function refundPayment($invoice, $transaction = null, $amount = null, ?string $note = null, array $options = []): array
+    public function refundPayment(string $txnId, float $amount, string $currency, array $metadata = []): string
     {
         $locale = Translation::resolveLocale(null, $this->di);
-        $invoiceId = $this->extractInvoiceIdArg($invoice);
+        $trimmedTxn = trim($txnId);
+
+        $snapshot = null;
+        if ($trimmedTxn !== '') {
+            try {
+                $snapshot = $this->getSnapshotStore()->findByTransactionId($trimmedTxn)
+                    ?? $this->getSnapshotStore()->findByPaymosInvoiceId($trimmedTxn);
+            } catch (\Throwable $e) {
+                $snapshot = null;
+            }
+        }
+
+        $metadataInvoiceId = isset($metadata['invoice_id']) && is_numeric($metadata['invoice_id'])
+            ? (int) $metadata['invoice_id']
+            : 0;
+        $snapshotInvoiceId = is_array($snapshot) && is_numeric($snapshot['platform_ref'] ?? null)
+            ? (int) $snapshot['platform_ref']
+            : 0;
+
+        if ($metadataInvoiceId > 0 && $snapshotInvoiceId > 0 && $metadataInvoiceId !== $snapshotInvoiceId) {
+            throw new Payment_Exception('Paymos transaction does not match the requested FOSSBilling invoice.');
+        }
+
+        $invoiceId = $metadataInvoiceId > 0 ? $metadataInvoiceId : $snapshotInvoiceId;
         if ($invoiceId <= 0) {
             throw new Payment_Exception('Invalid FOSSBilling invoice ID for refund.');
         }
 
-        $input = array_merge($options, ['invoice_id' => $invoiceId]);
-        if ($amount !== null && $amount !== '') {
-            $input['amount'] = (string) $amount;
+        $input = $metadata;
+        $input['invoice_id'] = $invoiceId;
+        if (is_finite($amount) && $amount > 0.0) {
+            $formatted = rtrim(rtrim(sprintf('%.12F', $amount), '0'), '.');
+            $input['amount'] = $formatted !== '' ? $formatted : '0';
+        }
+        $trimmedCurrency = strtoupper(trim($currency));
+        if ($trimmedCurrency !== '') {
+            $input['currency'] = $trimmedCurrency;
         }
 
         $this->ensureTablesOutsideTransaction();
 
         try {
-            return $this->getRefundAdapter()->refundPaymentForAdapter($input, $locale);
+            $result = $this->getRefundAdapter()->refundPaymentForAdapter($input, $locale);
+            $withdrawalId = isset($result['withdrawal_id']) && is_scalar($result['withdrawal_id'])
+                ? trim((string) $result['withdrawal_id'])
+                : (isset($result['refund_id']) && is_scalar($result['refund_id']) ? trim((string) $result['refund_id']) : '');
+            if ($withdrawalId === '') {
+                throw new Payment_Exception('Paymos refund completed without a withdrawal ID.');
+            }
+            return $withdrawalId;
+        } catch (Payment_Exception $e) {
+            throw $e;
         } catch (\Throwable $e) {
             throw new Payment_Exception(Config::redactStatic($e->getMessage()));
         }
@@ -468,7 +506,7 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
      * @param mixed $transaction
      * @return array<int, array<string, mixed>>
      */
-    public function listRefundsForTransaction($transaction): array
+    public function listRefundsForTransaction($transaction, ?string $currency = null): array
     {
         $txnId = '';
         if (is_string($transaction)) {
@@ -487,7 +525,7 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
             return [];
         }
 
-        return $this->getRefundAdapter()->listRefundsForTransaction($txnId);
+        return $this->getRefundAdapter()->listRefundsForTransaction($txnId, $currency);
     }
 
     /**
@@ -764,29 +802,6 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
         }
 
         return null;
-    }
-
-    /**
-     * @param mixed $invoice
-     */
-    private function extractInvoiceIdArg($invoice): int
-    {
-        if (is_numeric($invoice)) {
-            return (int) $invoice;
-        }
-        if (is_array($invoice) && isset($invoice['id']) && is_numeric($invoice['id'])) {
-            return (int) $invoice['id'];
-        }
-        if (is_object($invoice)) {
-            if (method_exists($invoice, 'getId') && is_numeric($invoice->getId())) {
-                return (int) $invoice->getId();
-            }
-            if (isset($invoice->id) && is_numeric($invoice->id)) {
-                return (int) $invoice->id;
-            }
-        }
-
-        return 0;
     }
 
     /**

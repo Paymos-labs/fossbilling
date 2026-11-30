@@ -380,11 +380,34 @@ final class SnapshotStore
     }
 
     /**
+     * Conditional CAS binding for a `creating` intent: updates ONLY paymos_invoice_id,
+     * payment_url, status, expires_at, updated_at when the row is still in `creating`
+     * with no `final_status`, so a concurrent settlement or paid_late note is NEVER overwritten.
+     */
+    public function bindCreatedSnapshot(
+        string $externalOrderId,
+        string $paymosInvoiceId,
+        string $paymentUrl,
+        string $status,
+        ?int $expiresAt
+    ): bool {
+        $this->ensureSchema();
+        $affected = $this->db->execute(
+            'UPDATE ' . self::TABLE
+            . ' SET paymos_invoice_id = ?, payment_url = ?, status = ?, expires_at = ?, updated_at = ?'
+            . ' WHERE external_order_id = ? AND status = ? AND (final_status IS NULL OR final_status = \'\')',
+            [$paymosInvoiceId, $paymentUrl, $status, $expiresAt, $this->now(), $externalOrderId, self::STATUS_CREATING]
+        );
+
+        return $affected === 1;
+    }
+
+    /**
      * How far this plugin got with crediting the client balance for one Paymos invoice.
      *
-     * `rel_id` is the client_balance.rel_id the credit was written with, so a retry can look it up.
+     * `rel_id` and `rel_type` identify the exact client_balance row the credit was written with.
      *
-     * @return array{state: string, tx_record: string, rel_id: string}
+     * @return array{state: string, tx_record: string, rel_id: string, rel_type: string}
      */
     public function fundsCreditState(string $externalOrderId): array
     {
@@ -392,23 +415,43 @@ final class SnapshotStore
         $meta = $row === null ? [] : self::decodeMeta($row['payload_meta'] ?? null);
         $credit = isset($meta['funds_credit']) && is_array($meta['funds_credit']) ? $meta['funds_credit'] : [];
 
+        $txRecord = isset($credit['tx_record']) && is_scalar($credit['tx_record']) ? (string) $credit['tx_record'] : '';
+        $relId = isset($credit['rel_id']) && is_scalar($credit['rel_id']) ? (string) $credit['rel_id'] : '';
+        $relType = isset($credit['rel_type']) && is_string($credit['rel_type']) && trim($credit['rel_type']) !== ''
+            ? trim($credit['rel_type'])
+            : ($txRecord !== '' ? 'transaction' : (str_starts_with($relId, 'pm_') ? 'Paymos' : 'transaction'));
+
         return [
             'state' => isset($credit['state']) && is_string($credit['state']) ? $credit['state'] : '',
-            'tx_record' => isset($credit['tx_record']) && is_scalar($credit['tx_record']) ? (string) $credit['tx_record'] : '',
-            'rel_id' => isset($credit['rel_id']) && is_scalar($credit['rel_id']) ? (string) $credit['rel_id'] : '',
+            'tx_record' => $txRecord,
+            'rel_id' => $relId,
+            'rel_type' => $relType,
         ];
     }
 
     /**
      * An empty $state clears the mark: the credit attempt provably never reached the balance.
      */
-    public function recordFundsCredit(string $externalOrderId, string $state, string $txRecord = '', string $relId = ''): void
-    {
-        $this->updateMeta($externalOrderId, static function (array $meta) use ($state, $txRecord, $relId): array {
+    public function recordFundsCredit(
+        string $externalOrderId,
+        string $state,
+        string $txRecord = '',
+        string $relId = '',
+        string $relType = ''
+    ): void {
+        $resolvedType = trim($relType) !== ''
+            ? trim($relType)
+            : ($txRecord !== '' ? 'transaction' : (str_starts_with($relId, 'pm_') ? 'Paymos' : 'transaction'));
+        $this->updateMeta($externalOrderId, static function (array $meta) use ($state, $txRecord, $relId, $resolvedType): array {
             if ($state === '') {
                 unset($meta['funds_credit']);
             } else {
-                $meta['funds_credit'] = ['state' => $state, 'tx_record' => $txRecord, 'rel_id' => $relId];
+                $meta['funds_credit'] = [
+                    'state' => $state,
+                    'tx_record' => $txRecord,
+                    'rel_id' => $relId,
+                    'rel_type' => $resolvedType,
+                ];
             }
             return $meta;
         });

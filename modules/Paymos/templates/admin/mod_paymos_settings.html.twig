@@ -1,17 +1,48 @@
 {% extends request.ajax ? "layout_blank.html.twig" : "layout_default.html.twig" %}
 
-{% block meta_title %}{{ labels.settings_title }}{% endblock %}
+{% set paymos_view = (status is defined and labels is defined) ? {
+    'status': status,
+    'labels': labels,
+    'callback_url': callback_url|default(status.callback_url|default('/index.php?_url=/api/guest/paymos/webhook')),
+    'csrf_token': csrf_token|default(''),
+    'api_connect_start': api_connect_start|default('api/admin/paymos/connect_start'|link),
+    'api_connect_poll': api_connect_poll|default('api/admin/paymos/connect_poll'|link),
+    'api_settings_save': api_settings_save|default('api/admin/paymos/settings_save'|link)
+} : (admin is defined ? admin.paymos_settings_view : {}) %}
+{% set status = paymos_view.status|default({'connected': false, 'decryption_error': false, 'https_valid': true, 'mode': 'sandbox', 'button_text': ''}) %}
+{% set labels = paymos_view.labels|default({}) %}
+{% set callback_url = paymos_view.callback_url|default('/index.php?_url=/api/guest/paymos/webhook') %}
+{% set csrf_token = paymos_view.csrf_token|default('') %}
+{% set api_connect_start = paymos_view.api_connect_start|default('api/admin/paymos/connect_start'|link) %}
+{% set api_connect_poll = paymos_view.api_connect_poll|default('api/admin/paymos/connect_poll'|link) %}
+{% set api_settings_save = paymos_view.api_settings_save|default('api/admin/paymos/settings_save'|link) %}
+
+{% block meta_title %}{{ labels.settings_title|default('Paymos Settings') }}{% endblock %}
 
 {% block content %}
-<div class="card" id="paymos-settings-card">
+<div
+    class="card"
+    id="paymos-settings-card"
+    data-api-connect-start="{{ api_connect_start }}"
+    data-api-connect-poll="{{ api_connect_poll }}"
+    data-api-settings-save="{{ api_settings_save }}"
+    data-label-starting="{{ labels.connect_starting|default('Starting…') }}"
+    data-label-waiting="{{ labels.connect_waiting|default('Waiting for approval.') }}"
+    data-label-open="{{ labels.connect_open|default('Open the approval page') }}"
+    data-label-blocked="{{ labels.connect_blocked|default('Your browser blocked the approval tab.') }}"
+    data-label-code="{{ labels.connect_code|default('Code:') }}"
+    data-label-failed="{{ labels.connect_failed|default('Could not connect Paymos. Please try again.') }}"
+    data-label-success="{{ labels.connect_success|default('Paymos connected. Reloading…') }}"
+    data-label-saved="{{ labels.config_saved|default('Settings saved.') }}"
+>
     <div class="card-header">
-        <h3 class="card-title">{{ labels.settings_title }}</h3>
+        <h3 class="card-title">{{ labels.settings_title|default('Paymos Settings') }}</h3>
     </div>
     <div class="card-body">
         <div class="mb-4 p-3 border rounded" id="paymos-connect-panel">
             <div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
                 <div>
-                    <strong>{{ labels.config_connection_label }}:</strong>
+                    <strong>{{ labels.config_connection_label|default('Connection') }}:</strong>
                     {% if status.connected %}
                         <span class="badge bg-success text-white ms-1" id="paymos-connection-badge">{{ labels.config_connection_connected }}</span>
                     {% else %}
@@ -23,6 +54,9 @@
                 </button>
             </div>
             <div class="mt-2 text-muted small" id="paymos-connect-status" role="status" aria-live="polite"></div>
+            {% if status.decryption_error|default(false) %}
+                <div class="alert alert-danger mt-3 mb-0" id="paymos-decryption-error" role="alert">{{ labels.config_decryption_error }}</div>
+            {% endif %}
             {% if not status.https_valid %}
                 <div class="alert alert-warning mt-3 mb-0">{{ labels.connect_https_required }}</div>
             {% endif %}
@@ -60,21 +94,29 @@
 
 <script>
 (function () {
+    var card = document.getElementById('paymos-settings-card');
+    if (!card) {
+        return;
+    }
     var connectBtn = document.getElementById('paymos-connect-button');
     var statusEl = document.getElementById('paymos-connect-status');
     var csrfInput = document.getElementById('paymos-csrf-token');
     var settingsForm = document.getElementById('paymos-settings-form');
     var feedbackEl = document.getElementById('paymos-settings-feedback');
 
+    var apiConnectStart = card.getAttribute('data-api-connect-start') || '';
+    var apiConnectPoll = card.getAttribute('data-api-connect-poll') || '';
+    var apiSettingsSave = card.getAttribute('data-api-settings-save') || '';
+
     var labels = {
-        starting: {{ labels.connect_starting|json_encode|raw }},
-        waiting: {{ labels.connect_waiting|json_encode|raw }},
-        open: {{ labels.connect_open|json_encode|raw }},
-        blocked: {{ labels.connect_blocked|json_encode|raw }},
-        code: {{ labels.connect_code|json_encode|raw }},
-        failed: {{ labels.connect_failed|json_encode|raw }},
-        success: {{ labels.connect_success|json_encode|raw }},
-        saved: {{ labels.config_saved|json_encode|raw }}
+        starting: card.getAttribute('data-label-starting') || '',
+        waiting: card.getAttribute('data-label-waiting') || '',
+        open: card.getAttribute('data-label-open') || '',
+        blocked: card.getAttribute('data-label-blocked') || '',
+        code: card.getAttribute('data-label-code') || '',
+        failed: card.getAttribute('data-label-failed') || '',
+        success: card.getAttribute('data-label-success') || '',
+        saved: card.getAttribute('data-label-saved') || ''
     };
 
     function postApi(url, payload) {
@@ -105,7 +147,7 @@
                 try { approvalTab.opener = null; } catch (e) {}
             }
 
-            postApi({{ api_connect_start|json_encode|raw }}, { return_url: window.location.href })
+            postApi(apiConnectStart, { return_url: window.location.href })
                 .then(function (data) {
                     if (approvalTab && !approvalTab.closed) {
                         approvalTab.location = data.verification_url;
@@ -125,7 +167,7 @@
 
                     var intervalMs = Math.max(1, Number(data.interval || 5)) * 1000;
                     setTimeout(function poll() {
-                        postApi({{ api_connect_poll|json_encode|raw }}, {})
+                        postApi(apiConnectPoll, {})
                             .then(function (pollRes) {
                                 if (pollRes.status === 'connected') {
                                     statusEl.textContent = labels.success;
@@ -157,7 +199,7 @@
         settingsForm.addEventListener('submit', function (event) {
             event.preventDefault();
             feedbackEl.textContent = '';
-            postApi({{ api_settings_save|json_encode|raw }}, {
+            postApi(apiSettingsSave, {
                 mode: document.getElementById('paymos-mode').value,
                 button_text: document.getElementById('paymos-button-text').value
             }).then(function () {

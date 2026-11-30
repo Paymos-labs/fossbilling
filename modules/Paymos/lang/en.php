@@ -26,6 +26,7 @@ return [
     'config_connection_label' => 'Connection',
     'config_connection_connected' => 'Connected — credentials are encrypted in this FOSSBilling installation',
     'config_connection_disconnected' => 'Not connected — click Connect Paymos and approve this installation',
+    'config_decryption_error' => 'Stored Paymos credentials could not be decrypted. Check config.php salt or reconnect Paymos.',
     'config_webhook_url_label' => 'Webhook URL',
     'config_webhook_url_description' => 'Registered automatically by Connect Paymos for both Sandbox and Live.',
     'config_button_text_label' => 'Button Text',

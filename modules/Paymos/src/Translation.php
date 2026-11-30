@@ -83,8 +83,10 @@ final class Translation
             $candidates[] = $explicitLocale;
         }
 
-        if (isset($_COOKIE['BBLANG']) && is_scalar($_COOKIE['BBLANG'])) {
-            $candidates[] = (string) $_COOKIE['BBLANG'];
+        foreach (['fossbilling_locale', 'BBLANG'] as $cookieKey) {
+            if (isset($_COOKIE[$cookieKey]) && is_scalar($_COOKIE[$cookieKey])) {
+                $candidates[] = (string) $_COOKIE[$cookieKey];
+            }
         }
 
         if (isset($_SESSION['locale']) && is_scalar($_SESSION['locale'])) {
@@ -98,17 +100,33 @@ final class Translation
             } elseif (isset($config['locale']) && is_scalar($config['locale'])) {
                 $candidates[] = (string) $config['locale'];
             }
+        } elseif ($config instanceof \ArrayAccess) {
+            try {
+                if ($config->offsetExists('i18n')) {
+                    $i18n = $config['i18n'];
+                    if (is_array($i18n) && isset($i18n['locale']) && is_scalar($i18n['locale'])) {
+                        $candidates[] = (string) $i18n['locale'];
+                    }
+                }
+                if ($config->offsetExists('locale') && is_scalar($config['locale'])) {
+                    $candidates[] = (string) $config['locale'];
+                }
+            } catch (\Throwable $e) {
+                // Fall through to static Config classes.
+            }
         }
 
-        if (class_exists('\\FOSSBilling\\Config') && method_exists('\\FOSSBilling\\Config', 'getProperty')) {
-            foreach (['i18n.locale', 'locale'] as $property) {
-                try {
-                    $configured = \FOSSBilling\Config::getProperty($property, '');
-                    if (is_scalar($configured) && trim((string) $configured) !== '') {
-                        $candidates[] = (string) $configured;
+        foreach (['\\FOSSBilling\\Core\\System\\Config', '\\FOSSBilling\\Config'] as $configClass) {
+            if (class_exists($configClass) && method_exists($configClass, 'getProperty')) {
+                foreach (['i18n.locale', 'locale'] as $property) {
+                    try {
+                        $configured = $configClass::getProperty($property, '');
+                        if (is_scalar($configured) && trim((string) $configured) !== '') {
+                            $candidates[] = (string) $configured;
+                        }
+                    } catch (\Throwable $e) {
+                        // Ignore config lookup errors in minimal environments.
                     }
-                } catch (\Throwable $e) {
-                    // Ignore config lookup errors in minimal environments.
                 }
             }
         }

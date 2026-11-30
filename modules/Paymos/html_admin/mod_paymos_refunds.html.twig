@@ -8,7 +8,12 @@
         <h3 class="card-title">{{ labels.refund_panel_title }}</h3>
     </div>
     <div class="card-body">
-        <form method="get" class="row g-2 align-items-end mb-4">
+        {% set refunds_action = refunds_form_action|default('paymos/refunds'|alink) %}
+        {% set refunds_url_param = refunds_form_url_param|default(request._url|default('')) %}
+        <form method="get" action="{{ refunds_action }}" class="row g-2 align-items-end mb-4">
+            {% if refunds_url_param is not empty %}
+                <input type="hidden" name="_url" value="{{ refunds_url_param }}">
+            {% endif %}
             <div class="col-auto">
                 <label class="form-label" for="paymos-refund-invoice-id">{{ labels.refund_invoice_id_label }}</label>
                 <input type="number" min="1" step="1" class="form-control" id="paymos-refund-invoice-id" name="invoice_id" value="{{ invoice_id > 0 ? invoice_id : '' }}" required>
@@ -25,7 +30,12 @@
         {% endif %}
 
         {% if panel %}
-            <div id="paymos-refunds" data-invoice-id="{{ panel.invoice_id }}">
+            <div
+                id="paymos-refunds"
+                data-invoice-id="{{ panel.invoice_id }}"
+                data-api-refund-submit="{{ api_refund_submit }}"
+                data-label-failed="{{ labels.refund_failed }}"
+            >
                 <div class="mb-3">
                     <strong>#{{ panel.invoice_id }}</strong>
                     {% if panel.amount and panel.currency %}
@@ -114,9 +124,10 @@
         return;
     }
     var invoiceId = Number(root.getAttribute('data-invoice-id') || '0');
+    var apiRefundSubmit = root.getAttribute('data-api-refund-submit') || '';
     var csrfInput = document.getElementById('paymos-refund-csrf');
     var errorEl = document.getElementById('paymos-refund-error');
-    var fallbackError = {{ labels.refund_failed|json_encode|raw }};
+    var fallbackError = root.getAttribute('data-label-failed') || '';
 
     document.querySelectorAll('.paymos-refund-action').forEach(function (button) {
         button.addEventListener('click', function () {
@@ -130,7 +141,7 @@
                 CSRFToken: csrfToken
             };
 
-            fetch({{ api_refund_submit|json_encode|raw }}, {
+            fetch(apiRefundSubmit, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },

@@ -21,6 +21,20 @@ use Paymos\Webhook\WebhookEvent;
 final class RefundAdapter implements NativeRefundProjectorInterface
 {
     private const DOCTRINE_INVOICE_ENTITY = 'Box\\Mod\\Invoice\\Entity\\Invoice';
+    private const DOCTRINE_PAY_GATEWAY_ENTITY = 'Box\\Mod\\Invoice\\Entity\\PayGateway';
+    private const PANEL_DISCOVERY_THROTTLE_SECONDS = 60;
+
+    /** @var array<string, int> */
+    private const ZERO_DECIMAL_CURRENCIES = [
+        'BIF' => 0, 'CLP' => 0, 'DJF' => 0, 'GNF' => 0, 'HUF' => 0, 'ISK' => 0,
+        'JPY' => 0, 'KMF' => 0, 'KRW' => 0, 'MGA' => 0, 'PYG' => 0, 'RWF' => 0,
+        'TWD' => 0, 'UGX' => 0, 'VND' => 0, 'VUV' => 0, 'XAF' => 0, 'XOF' => 0, 'XPF' => 0,
+    ];
+
+    /** @var array<string, int> */
+    private const THREE_DECIMAL_CURRENCIES = [
+        'BHD' => 3, 'IQD' => 3, 'JOD' => 3, 'KWD' => 3, 'LYD' => 3, 'OMR' => 3, 'TND' => 3,
+    ];
 
     /** @var array<int, string> */
     private const UNMANAGED_FIELDS = [
@@ -380,6 +394,8 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 'invoice_id' => (int) $intent->paymentKey(),
                 'operation_id' => $intent->operationId(),
                 'withdrawal_id' => $refund->withdrawalId(),
+                'paymos_invoice_id' => $intent->invoiceId(),
+                'original_transaction_id' => (string) ($draft['original_transaction_id'] ?? ''),
                 'amount_decimal' => $draft['amount_decimal'],
                 'amount_minor' => $draft['amount_minor'],
                 'currency' => $draft['currency'],
@@ -546,6 +562,8 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                                 'invoice_id' => (int) $paymentKey,
                                 'operation_id' => 'external_' . $refund->withdrawalId(),
                                 'withdrawal_id' => $refund->withdrawalId(),
+                                'paymos_invoice_id' => $refund->invoiceId(),
+                                'original_transaction_id' => (string) ($draft['original_transaction_id'] ?? ''),
                                 'amount_decimal' => $draft['amount_decimal'],
                                 'amount_minor' => $draft['amount_minor'],
                                 'currency' => $draft['currency'],
@@ -636,7 +654,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             ? (string) $snapshot['mapping']['environment']
             : '';
 
-        if ($environment !== '') {
+        if ($environment !== '' && $this->isPanelDiscoveryDue($environment)) {
             $this->discoverExternal($environment);
         }
 
@@ -862,7 +880,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
      *
      * @return array<int, array<string, mixed>>
      */
-    public function listRefundsForTransaction(string $transactionId): array
+    public function listRefundsForTransaction(string $transactionId, ?string $currency = null): array
     {
         $trimmed = trim($transactionId);
         if ($trimmed === '') {
@@ -875,20 +893,40 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             return [];
         }
 
-        $paymentKey = (string) ((int) $snapshot['platform_ref']);
+        $invoiceId = (int) $snapshot['platform_ref'];
+        $paymentKey = (string) $invoiceId;
+        $fallbackCurrency = ($currency !== null && trim($currency) !== '')
+            ? strtoupper(trim($currency))
+            : strtoupper((string) ($snapshot['currency'] ?? ''));
         $items = [];
 
         foreach ($this->store->forPayment($paymentKey) as $intent) {
             $obs = $intent->observation();
+            $draft = $intent->fullDraft();
+            $withdrawalId = $intent->withdrawalId();
+            $refundId = ($withdrawalId !== null && $withdrawalId !== '') ? $withdrawalId : $intent->operationId();
+            $itemAmount = is_array($draft) && isset($draft['amount_decimal']) && is_numeric($draft['amount_decimal'])
+                ? (float) $draft['amount_decimal']
+                : ($obs !== null && is_numeric($obs->principalDecimal()) ? (float) $obs->principalDecimal() : null);
+            $itemCurrency = is_array($draft) && isset($draft['currency']) && is_string($draft['currency']) && $draft['currency'] !== ''
+                ? strtoupper($draft['currency'])
+                : ($fallbackCurrency !== '' ? $fallbackCurrency : ($obs !== null ? $obs->currency() : null));
+
             $items[] = [
+                'id' => $refundId,
+                'invoice_id' => $invoiceId,
+                'amount' => $itemAmount,
+                'currency' => $itemCurrency,
+                'status' => $intent->cashState(),
+                'lines' => [],
                 'source' => 'plugin',
                 'operation_id' => $intent->operationId(),
-                'withdrawal_id' => $intent->withdrawalId(),
+                'withdrawal_id' => $withdrawalId,
                 'mode' => $intent->mode(),
                 'cash_state' => $intent->cashState(),
                 'projection_state' => $intent->projectionState(),
-                'amount' => $obs !== null ? $obs->principalDecimal() : null,
-                'currency' => $obs !== null ? $obs->currency() : null,
+                'crypto_amount' => $obs !== null ? $obs->principalDecimal() : null,
+                'crypto_currency' => $obs !== null ? $obs->currency() : null,
                 'network' => $obs !== null ? $obs->network() : null,
                 'review_reason' => $intent->toArray()['review_reason'],
             ];
@@ -896,15 +934,29 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
         foreach ($this->store->externalObservationsForPayment($paymentKey) as $row) {
             $obs = $row['observation'];
+            $isFull = ($obs['mode'] ?? '') === RefundStates::FULL;
+            $itemAmount = $isFull && isset($snapshot['amount']) && is_numeric($snapshot['amount'])
+                ? (float) $snapshot['amount']
+                : (isset($obs['amount']) && is_numeric($obs['amount']) ? (float) $obs['amount'] : null);
+            $itemCurrency = $isFull && $fallbackCurrency !== ''
+                ? $fallbackCurrency
+                : ($obs['currency'] ?? ($fallbackCurrency !== '' ? $fallbackCurrency : null));
+
             $items[] = [
+                'id' => (string) $obs['withdrawal_id'],
+                'invoice_id' => $invoiceId,
+                'amount' => $itemAmount,
+                'currency' => $itemCurrency,
+                'status' => (string) $obs['status'],
+                'lines' => [],
                 'source' => 'external',
                 'operation_id' => null,
                 'withdrawal_id' => $obs['withdrawal_id'],
                 'mode' => $obs['mode'],
                 'cash_state' => $obs['status'],
                 'projection_state' => $row['note_id'] !== null ? RefundStates::PROJECTION_APPLIED : RefundStates::PROJECTION_PENDING,
-                'amount' => $obs['amount'],
-                'currency' => $obs['currency'],
+                'crypto_amount' => $obs['amount'],
+                'crypto_currency' => $obs['currency'],
                 'network' => $obs['network'],
                 'review_reason' => $row['review_reason'],
             ];
@@ -1016,16 +1068,34 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                         }
                         if ($ref->getNumberOfParameters() >= 4) {
                             // FOSSBilling 2.0 native external_reversal projection (no second gateway call).
+                            $gatewayId = self::resolveGatewayId($di, $invoiceModel);
+                            $paymentId = isset($input['original_transaction_id']) && is_scalar($input['original_transaction_id']) && trim((string) $input['original_transaction_id']) !== ''
+                                ? trim((string) $input['original_transaction_id'])
+                                : '';
+                            if ($paymentId === '') {
+                                $snap = $snapshotStore->findPaidByPlatformRef((string) $invoiceId)
+                                    ?? $snapshotStore->findLatestByPlatformRef((string) $invoiceId);
+                                if (is_array($snap)) {
+                                    $paymentId = trim((string) ($snap['transaction_id'] ?? ''));
+                                    if ($paymentId === '') {
+                                        $paymentId = trim((string) ($snap['paymos_invoice_id'] ?? ''));
+                                    }
+                                }
+                            }
+                            if ($paymentId === '') {
+                                $paymentId = isset($input['paymos_invoice_id']) && is_scalar($input['paymos_invoice_id']) && trim((string) $input['paymos_invoice_id']) !== ''
+                                    ? trim((string) $input['paymos_invoice_id'])
+                                    : $withdrawalId;
+                            }
+
                             $invoiceService->refundInvoice($invoiceModel, $note, null, [
                                 'gateway_returned' => true,
                                 'gateway_refund' => false,
                                 'external_reversal' => [
-                                    'gateway' => 'Paymos',
-                                    'reference' => $nativeId,
-                                    'withdrawal_id' => $withdrawalId,
-                                    'operation_id' => $operationId,
-                                    'amount' => $amountDecimal,
-                                    'currency' => $currency,
+                                    'gateway_id' => $gatewayId,
+                                    'reversal_id' => $nativeId,
+                                    'payment_id' => $paymentId,
+                                    'amount' => (float) $amountDecimal,
                                 ],
                             ]);
                             $projectedVia20 = true;
@@ -1173,6 +1243,22 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     }
 
     /**
+     * ISO 4217 minor-unit decimal precision (0 for JPY/KRW/VND/etc., 3 for KWD/BHD/JOD/OMR/TND/etc., default 2).
+     */
+    public static function currencyMinorUnits(string $currency): int
+    {
+        $code = strtoupper(trim($currency));
+        if (isset(self::ZERO_DECIMAL_CURRENCIES[$code])) {
+            return 0;
+        }
+        if (isset(self::THREE_DECIMAL_CURRENCIES[$code])) {
+            return 3;
+        }
+
+        return 2;
+    }
+
+    /**
      * @param array<string, mixed> $snapshot
      * @return array<string, mixed>
      */
@@ -1183,12 +1269,21 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $total = AmountGuard::normalizeDecimal((string) ($invoice['total'] ?? ''));
         $currency = strtoupper(trim((string) ($invoice['currency'] ?? '')));
 
-        if ($total === null || $total === '0' || preg_match('/\A[0-9]+(?:\.[0-9]{1,2})?\z/', $total) !== 1 || $currency === '') {
+        if ($total === null || $total === '0' || $currency === '') {
+            throw new \RuntimeException('refund_native_precision_invalid');
+        }
+
+        $exponent = self::currencyMinorUnits($currency);
+        $pattern = $exponent === 0
+            ? '/\A[0-9]+\z/'
+            : '/\A[0-9]+(?:\.[0-9]{1,' . $exponent . '})?\z/';
+        if (preg_match($pattern, $total) !== 1) {
             throw new \RuntimeException('refund_native_precision_invalid');
         }
 
         $parts = explode('.', $total, 2);
-        $minor = ltrim($parts[0] . str_pad($parts[1] ?? '', 2, '0'), '0');
+        $frac = $exponent === 0 ? '' : str_pad($parts[1] ?? '', $exponent, '0');
+        $minor = ltrim($parts[0] . $frac, '0');
         if ($minor === '' || preg_match('/\A[1-9][0-9]*\z/', $minor) !== 1) {
             throw new \RuntimeException('refund_native_precision_invalid');
         }
@@ -1201,6 +1296,101 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             'original_transaction_id' => (string) ($mapping['transaction_id'] ?? ($mapping['paymos_invoice_id'] ?? '')),
             'send_email' => false,
         ];
+    }
+
+    private function isPanelDiscoveryDue(string $environment): bool
+    {
+        $key = 'panel_discovery_last_run_' . $environment;
+        $now = $this->now();
+        $rawLast = $this->credentialStore->getMetadata($key);
+        $lastRun = is_string($rawLast) && is_numeric($rawLast) ? (int) $rawLast : 0;
+        if ($lastRun > 0 && ($now - $lastRun) < self::PANEL_DISCOVERY_THROTTLE_SECONDS) {
+            return false;
+        }
+
+        $this->credentialStore->setMetadata($key, (string) $now);
+        return true;
+    }
+
+    /**
+     * Resolve integer PayGateway ID for FOSSBilling 2.0 `external_reversal.gateway_id`.
+     *
+     * @param mixed $di
+     */
+    private static function resolveGatewayId($di, object $invoiceModel): int
+    {
+        if (method_exists($invoiceModel, 'getGateway')) {
+            $gw = $invoiceModel->getGateway();
+            if (is_object($gw)) {
+                $gwId = method_exists($gw, 'getId') ? $gw->getId() : ($gw->id ?? null);
+                if (is_numeric($gwId) && (int) $gwId > 0) {
+                    return (int) $gwId;
+                }
+            }
+        }
+        if (method_exists($invoiceModel, 'getGatewayId') && is_numeric($invoiceModel->getGatewayId()) && (int) $invoiceModel->getGatewayId() > 0) {
+            return (int) $invoiceModel->getGatewayId();
+        }
+        if (isset($invoiceModel->gateway_id) && is_numeric($invoiceModel->gateway_id) && (int) $invoiceModel->gateway_id > 0) {
+            return (int) $invoiceModel->gateway_id;
+        }
+
+        $em = self::readDiKey($di, 'em');
+        if (is_object($em)) {
+            if (method_exists($em, 'getRepository') && class_exists(self::DOCTRINE_PAY_GATEWAY_ENTITY)) {
+                try {
+                    $gw = $em->getRepository(self::DOCTRINE_PAY_GATEWAY_ENTITY)->findOneBy(['gateway' => 'Paymos']);
+                    if (is_object($gw)) {
+                        $gwId = method_exists($gw, 'getId') ? $gw->getId() : ($gw->id ?? null);
+                        if (is_numeric($gwId) && (int) $gwId > 0) {
+                            return (int) $gwId;
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    // Continue.
+                }
+            }
+            if (method_exists($em, 'getConnection')) {
+                try {
+                    $conn = $em->getConnection();
+                    $val = null;
+                    if (is_object($conn) && method_exists($conn, 'fetchOne')) {
+                        $val = $conn->fetchOne('SELECT id FROM pay_gateway WHERE gateway = ? LIMIT 1', ['Paymos']);
+                    } elseif (is_object($conn) && method_exists($conn, 'executeQuery')) {
+                        $res = $conn->executeQuery('SELECT id FROM pay_gateway WHERE gateway = ? LIMIT 1', ['Paymos']);
+                        if (is_object($res) && method_exists($res, 'fetchOne')) {
+                            $val = $res->fetchOne();
+                        }
+                    } elseif ($conn instanceof \PDO || (is_object($conn) && method_exists($conn, 'getNativeConnection'))) {
+                        $pdo = $conn instanceof \PDO ? $conn : $conn->getNativeConnection();
+                        if ($pdo instanceof \PDO) {
+                            $stmt = $pdo->prepare('SELECT id FROM pay_gateway WHERE gateway = ? LIMIT 1');
+                            $stmt->execute(['Paymos']);
+                            $val = $stmt->fetchColumn();
+                        }
+                    }
+                    if (is_numeric($val) && (int) $val > 0) {
+                        return (int) $val;
+                    }
+                } catch (\Throwable $e) {
+                    // Continue.
+                }
+            }
+        }
+
+        $db = self::readDiKey($di, 'db');
+        if (is_object($db) && method_exists($db, 'findOne')) {
+            try {
+                $gw = $db->findOne('PayGateway', 'gateway = :gw', [':gw' => 'Paymos']);
+                if (is_object($gw) && isset($gw->id) && is_numeric($gw->id) && (int) $gw->id > 0) {
+                    return (int) $gw->id;
+                }
+            } catch (\Throwable $e) {
+                return 0;
+            }
+        }
+
+        return 0;
     }
 
     /**

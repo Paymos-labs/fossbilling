@@ -26,6 +26,7 @@ return [
     'config_connection_label' => 'Подключение',
     'config_connection_connected' => 'Подключено — ключи зашифрованы в этой установке FOSSBilling',
     'config_connection_disconnected' => 'Не подключено — нажмите «Подключить Paymos» и подтвердите установку',
+    'config_decryption_error' => 'Не удалось расшифровать сохранённые ключи Paymos. Проверьте salt в config.php или подключите Paymos заново.',
     'config_webhook_url_label' => 'URL вебхука',
     'config_webhook_url_description' => 'Регистрируется автоматически при подключении для песочницы и боевого режима.',
     'config_button_text_label' => 'Текст кнопки',

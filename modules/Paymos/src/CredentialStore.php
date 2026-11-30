@@ -95,15 +95,17 @@ final class CredentialStore
             }
         }
 
-        if (class_exists('\\FOSSBilling\\Config') && method_exists('\\FOSSBilling\\Config', 'getProperty')) {
-            foreach (['info.salt', 'salt'] as $property) {
-                try {
-                    $value = \FOSSBilling\Config::getProperty($property, '');
-                    if (is_scalar($value) && trim((string) $value) !== '') {
-                        return trim((string) $value);
+        foreach (['\\FOSSBilling\\Core\\System\\Config', '\\FOSSBilling\\Config'] as $configClass) {
+            if (class_exists($configClass) && method_exists($configClass, 'getProperty')) {
+                foreach (['info.salt', 'salt'] as $property) {
+                    try {
+                        $value = $configClass::getProperty($property, '');
+                        if (is_scalar($value) && trim((string) $value) !== '') {
+                            return trim((string) $value);
+                        }
+                    } catch (\Throwable $e) {
+                        // Continue trying fallback property keys.
                     }
-                } catch (\Throwable $e) {
-                    // Continue trying fallback property keys.
                 }
             }
         }
@@ -191,6 +193,32 @@ final class CredentialStore
             return count($this->loadCredentials()) > 0;
         } catch (\Throwable $e) {
             return false;
+        }
+    }
+
+    /**
+     * Whether encrypted credentials currently exist in storage (even if decryption fails).
+     */
+    public function hasStoredCredentials(): bool
+    {
+        $raw = $this->getMetadata(self::CREDENTIALS_KEY);
+        return is_string($raw) && trim($raw) !== '';
+    }
+
+    /**
+     * True when sealed credentials exist in storage but cannot be decrypted (e.g. rotated/missing salt).
+     */
+    public function hasDecryptionError(): bool
+    {
+        if (!$this->hasStoredCredentials()) {
+            return false;
+        }
+
+        try {
+            $this->loadCredentials();
+            return false;
+        } catch (\Throwable $e) {
+            return true;
         }
     }
 
@@ -325,7 +353,10 @@ final class CredentialStore
         $buttonText = array_key_exists('button_text', $settings)
             ? trim((string) $settings['button_text'])
             : $current['button_text'];
-        if (strlen($buttonText) > 120) {
+        $buttonLength = function_exists('mb_strlen')
+            ? mb_strlen($buttonText, 'UTF-8')
+            : (preg_match_all('/./us', $buttonText) !== false ? (int) preg_match_all('/./us', $buttonText) : strlen($buttonText));
+        if ($buttonLength > 120) {
             throw new \InvalidArgumentException('Button text must be at most 120 characters.');
         }
 

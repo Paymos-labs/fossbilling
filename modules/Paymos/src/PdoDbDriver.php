@@ -11,10 +11,22 @@ final class PdoDbDriver implements DbDriverInterface
     /** @var array<string, bool> */
     private array $localLocks = [];
 
+    /** @var array<string, resource> */
+    private array $sqliteLockHandles = [];
+
+    private ?string $sqliteScopeCache = null;
+
     public function __construct(\PDO $pdo)
     {
         $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
         $this->pdo = $pdo;
+    }
+
+    public function __destruct()
+    {
+        foreach (array_keys($this->sqliteLockHandles) as $name) {
+            $this->releaseSqliteLock($name);
+        }
     }
 
     /**
@@ -218,8 +230,40 @@ final class PdoDbDriver implements DbDriverInterface
         if ($driver === 'pgsql') {
             [$k1, $k2] = self::pgAdvisoryKeys($name);
             $stmt = $this->pdo->prepare('SELECT pg_try_advisory_lock(?, ?)');
-            $stmt->execute([$k1, $k2]);
-            return (bool) $stmt->fetchColumn();
+            $deadline = microtime(true) + max(0, $timeoutSeconds);
+            while (true) {
+                $stmt->execute([$k1, $k2]);
+                if (self::parsePgBool($stmt->fetchColumn())) {
+                    return true;
+                }
+                if (microtime(true) >= $deadline) {
+                    return false;
+                }
+                usleep(50_000);
+            }
+        }
+
+        if ($driver === 'sqlite') {
+            if (isset($this->sqliteLockHandles[$name])) {
+                return false;
+            }
+            $lockPath = $this->sqliteLockFilePath($name);
+            $fp = @fopen($lockPath, 'c+');
+            if ($fp === false) {
+                return false;
+            }
+            $deadline = microtime(true) + max(0, $timeoutSeconds);
+            while (true) {
+                if (@flock($fp, LOCK_EX | LOCK_NB)) {
+                    $this->sqliteLockHandles[$name] = $fp;
+                    return true;
+                }
+                if (microtime(true) >= $deadline) {
+                    @fclose($fp);
+                    return false;
+                }
+                usleep(50_000);
+            }
         }
 
         if (isset($this->localLocks[$name])) {
@@ -247,6 +291,10 @@ final class PdoDbDriver implements DbDriverInterface
             return $stmt->fetchColumn() !== false;
         }
 
+        if ($driver === 'sqlite') {
+            return isset($this->sqliteLockHandles[$name]) && is_resource($this->sqliteLockHandles[$name]);
+        }
+
         return isset($this->localLocks[$name]);
     }
 
@@ -266,7 +314,78 @@ final class PdoDbDriver implements DbDriverInterface
             return;
         }
 
+        if ($driver === 'sqlite') {
+            $this->releaseSqliteLock($name);
+            return;
+        }
+
         unset($this->localLocks[$name]);
+    }
+
+    /**
+     * Strict PostgreSQL boolean parsing so stringified `'f'` / `'false'` never evaluates true.
+     *
+     * @param mixed $value
+     */
+    public static function parsePgBool($value): bool
+    {
+        if ($value === true || $value === 1) {
+            return true;
+        }
+        if (is_string($value)) {
+            $normalized = strtolower(trim($value));
+            return $normalized === '1' || $normalized === 't' || $normalized === 'true';
+        }
+
+        return false;
+    }
+
+    private function sqliteLockFilePath(string $name): string
+    {
+        $scope = $this->sqliteLockScope();
+        return rtrim(sys_get_temp_dir(), '/\\')
+            . DIRECTORY_SEPARATOR
+            . 'paymos_fb_lock_'
+            . hash('sha256', $scope . '|' . $name)
+            . '.lock';
+    }
+
+    private function sqliteLockScope(): string
+    {
+        if ($this->sqliteScopeCache !== null) {
+            return $this->sqliteScopeCache;
+        }
+
+        try {
+            $rows = $this->fetchAll('PRAGMA database_list');
+            foreach ($rows as $row) {
+                if (($row['name'] ?? '') === 'main' && isset($row['file']) && is_string($row['file']) && trim($row['file']) !== '') {
+                    $file = trim($row['file']);
+                    $real = realpath($file);
+                    $this->sqliteScopeCache = 'file:' . ($real !== false ? $real : $file);
+                    return $this->sqliteScopeCache;
+                }
+            }
+        } catch (\Throwable $e) {
+            // Fall through to connection-scoped memory identifier.
+        }
+
+        $this->sqliteScopeCache = 'memory:' . spl_object_id($this->pdo);
+        return $this->sqliteScopeCache;
+    }
+
+    private function releaseSqliteLock(string $name): void
+    {
+        if (!isset($this->sqliteLockHandles[$name])) {
+            return;
+        }
+
+        $fp = $this->sqliteLockHandles[$name];
+        unset($this->sqliteLockHandles[$name]);
+        if (is_resource($fp)) {
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
+        }
     }
 
     /**

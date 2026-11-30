@@ -26,6 +26,7 @@ return [
     'config_connection_label' => 'Bağlantı',
     'config_connection_connected' => 'Bağlı — kimlik bilgileri bu FOSSBilling kurulumunda şifrelenerek saklanıyor',
     'config_connection_disconnected' => 'Bağlı değil — “Paymos’u bağla” düğmesine tıklayın ve bu kurulumu onaylayın',
+    'config_decryption_error' => 'Kayıtlı Paymos kimlik bilgileri çözülemedi. config.php dosyasındaki salt değerini kontrol edin veya Paymos’u yeniden bağlayın.',
     'config_webhook_url_label' => 'Webhook URL’si',
     'config_webhook_url_description' => 'Sandbox ve Canlı ortamlar için “Paymos’u bağla” ile otomatik olarak kaydedilir.',
     'config_button_text_label' => 'Düğme metni',

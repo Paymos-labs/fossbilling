@@ -19,7 +19,9 @@ use PaymosFossBilling\SnapshotStore;
 use PaymosFossBilling\Translation;
 
 if (!class_exists(__NAMESPACE__ . '\\AdminApiBase', false)) {
-    if (class_exists('\\FOSSBilling\\Api\\AbstractApi')) {
+    if (class_exists('\\FOSSBilling\\Core\\Api\\AbstractApi')) {
+        class_alias('\\FOSSBilling\\Core\\Api\\AbstractApi', __NAMESPACE__ . '\\AdminApiBase');
+    } elseif (class_exists('\\FOSSBilling\\Api\\AbstractApi')) {
         class_alias('\\FOSSBilling\\Api\\AbstractApi', __NAMESPACE__ . '\\AdminApiBase');
     } elseif (class_exists('\\Api_Abstract')) {
         class_alias('\\Api_Abstract', __NAMESPACE__ . '\\AdminApiBase');
@@ -137,6 +139,35 @@ class Admin extends AdminApiBase
         $status['button_text'] = $effective['button_text'];
 
         return $status;
+    }
+
+    /**
+     * Read-only view model for mod_paymos_settings.html.twig so opening
+     * /admin/extension/settings/paymos directly hydrates the exact same page as /admin/paymos.
+     *
+     * @param array<string, mixed> $data
+     * @return array<string, mixed>
+     */
+    public function settings_view(array $data = []): array
+    {
+        $this->authorize($data, false, 'manage_settings');
+        $locale = Translation::resolveLocale(
+            isset($data['locale']) && is_string($data['locale']) ? $data['locale'] : null,
+            $this->di
+        );
+        $storeUrl = $this->resolveSourceUrl($data);
+        $status = $this->status(['source_url' => $storeUrl]);
+
+        return [
+            'status' => $status,
+            'callback_url' => (string) ($status['callback_url'] ?? Config::CALLBACK_PATH),
+            'csrf_token' => $this->readSessionCsrfToken(),
+            'locale' => $locale,
+            'labels' => Translation::all($locale),
+            'api_connect_start' => $this->adminApiUrl('paymos/connect_start'),
+            'api_connect_poll' => $this->adminApiUrl('paymos/connect_poll'),
+            'api_settings_save' => $this->adminApiUrl('paymos/settings_save'),
+        ];
     }
 
     /**
@@ -307,29 +338,141 @@ class Admin extends AdminApiBase
         $modService = self::readDiKey($this->di, 'mod_service');
         $loggedAdmin = self::readDiKey($this->di, 'loggedin_admin');
         if (is_callable($modService) && is_object($loggedAdmin)) {
+            $staffService = null;
             try {
                 $staffService = $modService('staff');
-                if (is_object($staffService) && method_exists($staffService, 'hasPermission')) {
-                    if (!$staffService->hasPermission($loggedAdmin, 'paymos', $permission)) {
-                        throw new \RuntimeException('paymos_admin_permission_denied', 403);
-                    }
-                }
-            } catch (\RuntimeException $e) {
-                if ($e->getCode() === 403) {
-                    throw $e;
-                }
             } catch (\Throwable $e) {
-                // Permission hook unavailable in minimal DI stubs.
+                $staffService = null;
+            }
+            if (is_object($staffService) && method_exists($staffService, 'hasPermission')) {
+                try {
+                    $allowed = (bool) $staffService->hasPermission($loggedAdmin, 'paymos', $permission);
+                } catch (\Throwable $e) {
+                    throw new \RuntimeException('paymos_admin_permission_denied', 403, $e);
+                }
+                if (!$allowed) {
+                    throw new \RuntimeException('paymos_admin_permission_denied', 403);
+                }
             }
         }
 
-        if ($requireCsrf) {
+        if ($requireCsrf && !$this->isHttpBasicAdminApiAuth()) {
             $expectedToken = $this->readSessionCsrfToken();
             $providedToken = $this->readProvidedCsrfToken($data);
             if ($expectedToken === '' || $providedToken === '' || !hash_equals($expectedToken, $providedToken)) {
                 throw new \RuntimeException('paymos_csrf_invalid', 403);
             }
         }
+    }
+
+    /**
+     * Detect requests authenticated via FOSSBilling's HTTP Basic Admin API token
+     * (Authorization: Basic base64("admin:<api_token>")), where no browser session CSRF exists.
+     */
+    private function isHttpBasicAdminApiAuth(): bool
+    {
+        $user = '';
+        $password = '';
+
+        if (isset($_SERVER['PHP_AUTH_USER']) && is_scalar($_SERVER['PHP_AUTH_USER'])) {
+            $user = trim((string) $_SERVER['PHP_AUTH_USER']);
+            $password = isset($_SERVER['PHP_AUTH_PW']) && is_scalar($_SERVER['PHP_AUTH_PW'])
+                ? (string) $_SERVER['PHP_AUTH_PW']
+                : '';
+        } else {
+            foreach (['HTTP_AUTHORIZATION', 'REDIRECT_HTTP_AUTHORIZATION'] as $headerKey) {
+                if (!isset($_SERVER[$headerKey]) || !is_scalar($_SERVER[$headerKey])) {
+                    continue;
+                }
+                $header = trim((string) $_SERVER[$headerKey]);
+                if (stripos($header, 'Basic ') === 0) {
+                    $decoded = base64_decode(trim(substr($header, 6)), true);
+                    if (is_string($decoded) && strpos($decoded, ':') !== false) {
+                        [$parsedUser, $parsedPass] = explode(':', $decoded, 2);
+                        $user = trim($parsedUser);
+                        $password = $parsedPass;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (strtolower($user) !== 'admin' || trim($password) === '') {
+            return false;
+        }
+
+        $configuredToken = $this->readConfiguredApiToken();
+        if ($configuredToken !== '') {
+            return hash_equals($configuredToken, $password);
+        }
+
+        $loggedAdmin = self::readDiKey($this->di, 'loggedin_admin');
+        if (is_object($loggedAdmin)) {
+            $role = method_exists($loggedAdmin, 'getRole')
+                ? (string) $loggedAdmin->getRole()
+                : (isset($loggedAdmin->role) && is_scalar($loggedAdmin->role) ? (string) $loggedAdmin->role : '');
+            if (strtolower(trim($role)) === 'api') {
+                return true;
+            }
+        }
+
+        $session = self::readDiKey($this->di, 'session');
+        if (is_object($session) && method_exists($session, 'get') && $session->get('admin') !== null) {
+            return false;
+        }
+        if (isset($_SESSION['admin']) && $_SESSION['admin'] !== null && $_SESSION['admin'] !== '') {
+            return false;
+        }
+
+        return true;
+    }
+
+    private function readConfiguredApiToken(): string
+    {
+        $modService = self::readDiKey($this->di, 'mod_service');
+        if (is_callable($modService)) {
+            try {
+                $systemService = $modService('system');
+                if (is_object($systemService) && method_exists($systemService, 'getParamValue')) {
+                    $val = $systemService->getParamValue('api_token');
+                    if (is_scalar($val) && trim((string) $val) !== '') {
+                        return trim((string) $val);
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Fall through.
+            }
+        }
+
+        $config = self::readDiKey($this->di, 'config');
+        if (is_array($config) && isset($config['api']['token']) && is_scalar($config['api']['token'])) {
+            return trim((string) $config['api']['token']);
+        }
+
+        return '';
+    }
+
+    private function adminApiUrl(string $endpoint): string
+    {
+        $clean = ltrim($endpoint, '/');
+        $url = self::readDiKey($this->di, 'url');
+        if (is_object($url) && method_exists($url, 'link')) {
+            $built = (string) $url->link('api/admin/' . $clean);
+            if (trim($built) !== '') {
+                return $built;
+            }
+        }
+
+        $storeUrl = Service::resolveStoreUrl($this->di);
+        if ($storeUrl !== '') {
+            $parsed = parse_url($storeUrl);
+            $basePath = is_array($parsed) && isset($parsed['path']) ? rtrim((string) $parsed['path'], '/') : '';
+            if ($basePath !== '' && $basePath !== '/') {
+                return $basePath . '/index.php?_url=/api/admin/' . $clean;
+            }
+        }
+
+        return '/index.php?_url=/api/admin/' . $clean;
     }
 
     /**
@@ -416,7 +559,8 @@ class Admin extends AdminApiBase
 
     /**
      * FOSSBilling core keeps the admin CSRF token in the session under `csrf_token`
-     * (TwigFactory::getCsrfToken, Api controller _checkCSRFToken).
+     * (TwigFactory::getCsrfToken, Api controller _checkCSRFToken), falling back on
+     * legacy 0.6/0.7 installations to `hash('md5', session_id())`.
      */
     private function readSessionCsrfToken(): string
     {
@@ -430,6 +574,13 @@ class Admin extends AdminApiBase
             }
             if (isset($_SESSION[$key]) && is_scalar($_SESSION[$key]) && trim((string) $_SESSION[$key]) !== '') {
                 return trim((string) $_SESSION[$key]);
+            }
+        }
+
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            $sid = session_id();
+            if (is_string($sid) && $sid !== '') {
+                return hash('md5', $sid);
             }
         }
 

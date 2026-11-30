@@ -23,8 +23,7 @@ if (!interface_exists(__NAMESPACE__ . '\\ControllerDiInterface', false)) {
             /** @param mixed $di */
             public function setDi($di): void;
 
-            /** @return mixed */
-            public function getDi();
+            public function getDi(): ?\Pimple\Container;
         }
     }
 }
@@ -40,10 +39,9 @@ class Admin implements ControllerDiInterface
         $this->di = $di;
     }
 
-    /** @return mixed */
-    public function getDi()
+    public function getDi(): ?\Pimple\Container
     {
-        return $this->di;
+        return $this->di instanceof \Pimple\Container ? $this->di : null;
     }
 
     /**
@@ -175,6 +173,8 @@ class Admin implements ControllerDiInterface
             }
         }
 
+        $refundsForm = $this->splitFormUrl($this->adminPageUrl('paymos/refunds'));
+
         $vars = [
             'invoice_id' => $invoiceId,
             'panel' => $panel,
@@ -183,9 +183,75 @@ class Admin implements ControllerDiInterface
             'locale' => $locale,
             'labels' => Translation::all($locale),
             'api_refund_submit' => $this->adminApiUrl('paymos/refund_submit'),
+            'refunds_form_action' => $refundsForm['action'],
+            'refunds_form_url_param' => $refundsForm['url_param'],
         ];
 
         return $app->render('mod_paymos_refunds', $vars);
+    }
+
+    private function adminPageUrl(string $path): string
+    {
+        $clean = ltrim($path, '/');
+        $url = self::readDiKey($this->di, 'url');
+        if (is_object($url) && method_exists($url, 'adminLink')) {
+            $built = trim((string) $url->adminLink($clean));
+            if ($built !== '') {
+                return $built;
+            }
+        }
+
+        $storeUrl = Service::resolveStoreUrl($this->di);
+        if ($storeUrl !== '') {
+            $parsed = parse_url($storeUrl);
+            $basePath = is_array($parsed) && isset($parsed['path']) ? rtrim((string) $parsed['path'], '/') : '';
+            if ($basePath !== '' && $basePath !== '/') {
+                return $basePath . '/index.php?_url=/admin/' . $clean;
+            }
+        }
+
+        if (isset($_GET['_url']) && is_scalar($_GET['_url']) && trim((string) $_GET['_url']) !== '') {
+            return '/index.php?_url=/admin/' . $clean;
+        }
+
+        return '/admin/' . $clean;
+    }
+
+    /**
+     * Split a FOSSBilling admin link into form `action` + optional hidden `_url` query route
+     * so GET search forms work on both SEF and non-SEF installations.
+     *
+     * @return array{action: string, url_param: string}
+     */
+    private function splitFormUrl(string $targetUrl): array
+    {
+        $parts = parse_url($targetUrl);
+        if (!is_array($parts)) {
+            return ['action' => $targetUrl, 'url_param' => ''];
+        }
+
+        $urlParam = '';
+        if (isset($parts['query']) && is_string($parts['query']) && $parts['query'] !== '') {
+            parse_str($parts['query'], $query);
+            if (isset($query['_url']) && is_scalar($query['_url'])) {
+                $urlParam = trim((string) $query['_url']);
+            }
+        }
+
+        if ($urlParam === '') {
+            return ['action' => $targetUrl, 'url_param' => ''];
+        }
+
+        $action = '';
+        if (isset($parts['scheme']) && isset($parts['host'])) {
+            $action .= $parts['scheme'] . '://' . $parts['host'];
+            if (isset($parts['port'])) {
+                $action .= ':' . $parts['port'];
+            }
+        }
+        $action .= (string) ($parts['path'] ?? '/index.php');
+
+        return ['action' => $action, 'url_param' => $urlParam];
     }
 
     private function adminApiUrl(string $endpoint): string
@@ -213,7 +279,7 @@ class Admin implements ControllerDiInterface
 
     private function requireAdminSession(): void
     {
-        $flag = self::readDiKey($this->di, 'is_admin_logged');
+        $flag = self::readDiKey($this->di, 'is_admin_logged', true);
         if ($flag === true) {
             return;
         }
@@ -221,7 +287,7 @@ class Admin implements ControllerDiInterface
             throw new \RuntimeException('paymos_admin_access_denied', 403);
         }
 
-        $auth = self::readDiKey($this->di, 'auth');
+        $auth = self::readDiKey($this->di, 'auth', true);
         if (is_object($auth) && method_exists($auth, 'isAdminLoggedIn') && $auth->isAdminLoggedIn()) {
             return;
         }
@@ -231,7 +297,8 @@ class Admin implements ControllerDiInterface
 
     /**
      * FOSSBilling core keeps the admin CSRF token in the session under `csrf_token`
-     * (TwigFactory::getCsrfToken, Api controller _checkCSRFToken).
+     * (TwigFactory::getCsrfToken, Api controller _checkCSRFToken), falling back on
+     * legacy 0.6/0.7 installations to `hash('md5', session_id())`.
      */
     private function csrfToken(): string
     {
@@ -248,14 +315,36 @@ class Admin implements ControllerDiInterface
             }
         }
 
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            $sid = session_id();
+            if (is_string($sid) && $sid !== '') {
+                return hash('md5', $sid);
+            }
+        }
+
         return '';
+    }
+
+    private static function isAuthRedirectException(\Throwable $e): bool
+    {
+        foreach ([
+            '\\FOSSBilling\\Core\\Exception\\AuthenticationRequiredException',
+            '\\FOSSBilling\\Exception\\AuthenticationRequiredException',
+            '\\AuthenticationRequiredException',
+        ] as $cls) {
+            if (class_exists($cls) && $e instanceof $cls) {
+                return true;
+            }
+        }
+
+        return str_ends_with(get_class($e), 'AuthenticationRequiredException');
     }
 
     /**
      * @param mixed $di
      * @return mixed
      */
-    private static function readDiKey($di, string $key)
+    private static function readDiKey($di, string $key, bool $propagateAuthRedirect = false)
     {
         if (is_array($di)) {
             return $di[$key] ?? null;
@@ -264,6 +353,9 @@ class Admin implements ControllerDiInterface
             try {
                 return $di->offsetExists($key) ? $di[$key] : null;
             } catch (\Throwable $e) {
+                if ($propagateAuthRedirect && self::isAuthRedirectException($e)) {
+                    throw $e;
+                }
                 return null;
             }
         }
@@ -271,6 +363,9 @@ class Admin implements ControllerDiInterface
             try {
                 return $di->has($key) ? $di->get($key) : null;
             } catch (\Throwable $e) {
+                if ($propagateAuthRedirect && self::isAuthRedirectException($e)) {
+                    throw $e;
+                }
                 return null;
             }
         }
