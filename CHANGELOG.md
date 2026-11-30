@@ -7,6 +7,10 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-11-30
+
+- chore: rebuild canonical CMS package
+
 ## [1.0.7] - 2026-11-30
 
 - fix(plugins): fix PHP 8.5 SplObjectStorage deprecation, ruff/mypy python-sdk fallback, and isolated mirror preflight paths
