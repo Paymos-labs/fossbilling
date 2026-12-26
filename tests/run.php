@@ -18,7 +18,7 @@ declare(strict_types=1);
  * - Contract 5: RefundIntentStore (full RefundIntentStoreInterface + RefundCandidateStoreInterface), RefundAdapter
  *               (full + overpayment, async no-premature-debit, FOSSBilling 2.0 external_reversal + 0.7 fallback,
  *               RefundDiscovery + ExternalRefundObservation, panel, rejects, adapter refundPayment/listRefundsForTransaction)
- * - Six native locales (en, ru, de, es, tr, zh-Hans) full key parity & translation verification
+ * - Native locales full key parity & translation verification
  */
 
 if (!class_exists('Payment_Exception', false)) {
@@ -2553,12 +2553,19 @@ $runner->test('Contract 5: Overpayment refund leaves invoice paid, RefundDiscove
 });
 
 // ---------------------------------------------------------------------------
-// 7. Six Native Locales (en, ru, de, es, tr, zh-Hans)
+// 7. Native Locales
 // ---------------------------------------------------------------------------
 
-$runner->test('Packaging & Localization: all 6 locales have 100% key parity and real native translations', function () use ($pluginRoot): void {
+$runner->test('Packaging & Localization: all supported locales have 100% key parity and real native translations', function () use ($pluginRoot): void {
     $locales = Translation::supportedLocales();
-    TestRunner::assertEquals(['en', 'ru', 'de', 'es', 'tr', 'zh-Hans'], $locales);
+    $diskFiles = glob($pluginRoot . '/modules/Paymos/lang/*.php');
+    TestRunner::assertTrue(is_array($diskFiles) && count($diskFiles) > 0, 'Expected locale catalog files in modules/Paymos/lang/');
+    $diskLocales = array_map(static fn (string $p): string => basename($p, '.php'), $diskFiles);
+    sort($diskLocales);
+    $sortedLocales = $locales;
+    sort($sortedLocales);
+    TestRunner::assertEquals($diskLocales, $sortedLocales, 'Translation::supportedLocales() must match shipped lang/*.php catalogs');
+    TestRunner::assertTrue(in_array('en', $locales, true), 'en must be in supportedLocales()');
 
     $en = require $pluginRoot . '/modules/Paymos/lang/en.php';
     TestRunner::assertTrue(is_array($en) && count($en) >= 35, 'en.php must have >=35 keys');
@@ -2591,7 +2598,8 @@ $runner->test('Packaging & Localization: all 6 locales have 100% key parity and 
     TestRunner::assertEquals('zh-Hans', Translation::normalizeLocale('zh-Hans'));
     TestRunner::assertEquals('ru', Translation::normalizeLocale('ru_RU'));
     TestRunner::assertEquals('de', Translation::normalizeLocale('deutsch'));
-    TestRunner::assertEquals('en', Translation::normalizeLocale('fr_FR'));
+    TestRunner::assertEquals('en', Translation::normalizeLocale('qaa'));
+    TestRunner::assertEquals('en', Translation::normalizeLocale('qaa_ZZ'));
 
     // Russian copy sanity (no канцелярит)
     $ru = require $pluginRoot . '/modules/Paymos/lang/ru.php';
@@ -4685,9 +4693,12 @@ $runner->test('Audit #16/#19/#24/#25/#26/#28: ISO 4217 0/2/3-decimal refunds, un
     $cyrillic121 = str_repeat('Ж', 121);
     TestRunner::assertThrows(\InvalidArgumentException::class, static fn () => $credStore->saveSettings(['mode' => 'sandbox', 'button_text' => $cyrillic121]), '120 characters');
 
-    // Bug #25: All 6 README files declare paymos/php-sdk >= 1.12.0
-    foreach (['README.md', 'README.de.md', 'README.es.md', 'README.ru.md', 'README.tr.md', 'README.zh-CN.md'] as $readmeFile) {
-        $text = (string) file_get_contents($pluginRoot . '/' . $readmeFile);
+    // Bug #25: All shipped README files declare paymos/php-sdk >= 1.12.0
+    $readmeFiles = glob($pluginRoot . '/README*.md');
+    TestRunner::assertTrue(is_array($readmeFiles) && count($readmeFiles) > 0, 'Expected README*.md files in plugin root');
+    foreach ($readmeFiles as $readmePath) {
+        $readmeFile = basename($readmePath);
+        $text = (string) file_get_contents($readmePath);
         TestRunner::assertContains('paymos/php-sdk >= 1.12.0', $text, $readmeFile . ' must reference SDK >= 1.12.0');
         TestRunner::assertNotContains('1.11.0', $text, $readmeFile . ' must not contain stale 1.11.0 floor');
     }
