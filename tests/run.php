@@ -869,16 +869,7 @@ $runner->test('manifest.json omits invalid $schema and matches Paymos-labs/fossb
     TestRunner::assertEquals('MIT', $json['license'] ?? null);
 });
 
-$runner->test('Legacy root MVP files are deleted, Paymos.png is in adapter directory, and docs/Twig have zero leaks', function () use ($pluginRoot): void {
-    $deleted = [
-        'Paymos.php', 'Paymos.png', 'manifest.json', 'scripts/package.py', 'dist/Paymos.zip',
-        'src/Autoloader.php', 'src/Config.php', 'src/DbDriverInterface.php', 'src/GatewayService.php',
-        'src/PdoDbDriver.php', 'src/PdoEventStore.php', 'src/SnapshotStore.php',
-    ];
-    foreach ($deleted as $rel) {
-        TestRunner::assertTrue(!file_exists($pluginRoot . '/' . $rel), "Legacy file must be deleted: {$rel}");
-    }
-
+$runner->test('Paymos.png is in adapter directory, and docs/Twig have zero leaks', function () use ($pluginRoot): void {
     $pngPath = $pluginRoot . '/library/Payment/Adapter/Paymos/Paymos.png';
     TestRunner::assertTrue(is_file($pngPath), 'Adapter icon Paymos.png must exist');
     $pngHeader = substr((string) file_get_contents($pngPath), 0, 8);

@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/fossbilling-paymos",
-  "source_commit": "e8a8702d00528adc88d456cdc4c7f7d113be6119",
-  "version": "1.0.10"
+  "source_commit": "f454d1c5d347c2aaf4211ea63adaf87b601201b5",
+  "version": "1.0.11"
 }
