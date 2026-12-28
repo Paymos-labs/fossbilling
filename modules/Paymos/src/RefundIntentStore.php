@@ -625,12 +625,23 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
         }
     }
 
-    public function assertNoExternalReview(string $paymentKey): void
+    public function assertNoExternalReview(string $paymentKey, ?string $activeInvoiceId = null): void
     {
+        $activeInvoiceId = $activeInvoiceId !== null ? trim($activeInvoiceId) : '';
         foreach ($this->externalObservationsForPayment($paymentKey) as $row) {
-            if (($row['review_reason'] ?? null) !== null) {
-                throw new \RuntimeException('refund_unbound_requires_review');
+            $reason = $row['review_reason'] ?? null;
+            if ($reason === null) {
+                continue;
             }
+            $obsInvoiceId = trim((string) ($row['observation']['invoice_id'] ?? ''));
+            if ($activeInvoiceId !== ''
+                && $obsInvoiceId !== ''
+                && $obsInvoiceId !== $activeInvoiceId
+                && in_array($reason, ['refund_external_environment_mismatch', 'refund_external_cross_environment_paid_snapshot'], true)
+            ) {
+                continue;
+            }
+            throw new \RuntimeException('refund_unbound_requires_review');
         }
     }
 

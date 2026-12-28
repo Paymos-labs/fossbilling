@@ -619,6 +619,13 @@ final class InMemoryDbDriver implements DbDriverInterface
             return array_slice($matches, 0, 1);
         }
 
+        if ($normalized === "SELECT * FROM paymos_invoice_snapshots WHERE platform_ref = ? AND (status IN ('paid', 'paid_over') OR final_status IN ('paid', 'paid_over')) ORDER BY renewal_attempt DESC, updated_at DESC") {
+            $matches = array_values(array_filter($this->snapshots, static fn (array $r): bool => $r['platform_ref'] === (string) $params[0]
+                && (in_array($r['status'], ['paid', 'paid_over'], true) || in_array($r['final_status'], ['paid', 'paid_over'], true))));
+            usort($matches, static fn (array $a, array $b): int => ($b['renewal_attempt'] <=> $a['renewal_attempt']) ?: ($b['updated_at'] <=> $a['updated_at']));
+            return $matches;
+        }
+
         if (preg_match('/\ASELECT \* FROM paymos_invoice_snapshots WHERE updated_at >= \? AND status NOT IN/', $normalized) === 1) {
             $cutoff = (int) $params[0];
             $hasCursor = str_contains($normalized, 'AND (updated_at > ? OR (updated_at = ? AND external_order_id > ?))');
@@ -1477,6 +1484,7 @@ $runner->test('Contract 4: Guest::webhook() emits exact HTTP 401/200/409/400, ve
     $eventStore->release('evt_inflight_502');
 
     // 7. Live RedBean 0.7 settlement + Amount mismatch hold -> HTTP 400 manual_review -> then fixed amount succeeds
+    $credStore->saveSettings(['mode' => 'live']);
     $redBeanInvoice = (object) ['id' => 502, 'client_id' => 22, 'status' => 'unpaid', 'total' => '999.00', 'currency' => 'EUR'];
     $redBeanClient = (object) ['id' => 22];
     $rbCredits = [];
@@ -4701,6 +4709,789 @@ $runner->test('Audit #16/#19/#24/#25/#26/#28: ISO 4217 0/2/3-decimal refunds, un
         TestRunner::assertContains('NewGuid()', $buildScript, 'build-fossbilling-plugin.ps1 must use unique GUID staging dir');
         TestRunner::assertContains('modules/Paymos/README.md', $buildScript, 'build-fossbilling-plugin.ps1 must place docs inside modules/Paymos/');
     }
+});
+
+$runner->test('Environment isolation: sandbox-in-live, live-in-sandbox, strict boolean is_test, legacy live config parity, and external sandbox refund isolation', function (): void {
+    $db = new InMemoryDbDriver();
+    $now = 1760500000;
+    $clock = static function () use (&$now): int { return $now; };
+    $salt = 'salt-env-isolation';
+    $credStore = new CredentialStore($db, $salt, $clock);
+    $credStore->saveCredentials(sampleCredentials(true, true));
+    $credStore->saveSettings(['mode' => 'live']);
+    $snapshots = new SnapshotStore($db, $clock);
+    $events = new PdoEventStore($db, $clock);
+
+    // 1. Sandbox invoice paid after switching to LIVE -> blocked (HTTP 200 environment_mismatch, no addFunds/pay, idempotent note)
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_1901_0',
+        'paymos_invoice_id' => 'inv_sbx_1901',
+        'platform_ref' => '1901',
+        'client_id' => '19',
+        'amount' => '100',
+        'invoice_total' => '100',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_1901',
+        'status' => 'awaiting_payment',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+
+    $paidCalls = 0;
+    $notes = [];
+    $httpCalls = 0;
+    $failTransport = new class($httpCalls) implements TransportInterface {
+        public int $calls;
+        public function __construct(int &$c) { $this->calls = &$c; }
+        public function request($method, $url, array $headers, $body, $timeoutSeconds) {
+            $this->calls++;
+            throw new \RuntimeException('Unexpected HTTP request for mismatched env: ' . $url);
+        }
+    };
+
+    $liveConfig = Config::forWebhooks($credStore);
+    TestRunner::assertEquals('live', $liveConfig->environment());
+    $liveProc = new CallbackProcessor(
+        $liveConfig,
+        $events,
+        $snapshots,
+        static fn (int $id): array => ['id' => $id, 'amount' => '100.00', 'currency' => 'USD', 'paid' => false, 'client_id' => 19],
+        static function () use (&$paidCalls): void { $paidCalls++; },
+        static function (int $id, string $note) use (&$notes): void { $notes[] = [$id, $note]; },
+        static fn (string $env): Client => new Client($liveConfig->clientConfig($env), $failTransport),
+        null,
+        $clock
+    );
+
+    // Non-terminal sandbox webhook while live -> HTTP 200 environment_mismatch, no status mutation, no note
+    $confBody = (string) json_encode([
+        'event_id' => 'evt_sbx_live_conf_1901',
+        'event_type' => 'invoice.confirming',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'invoice_id' => 'inv_sbx_1901',
+            'project_id' => 'prj_sandbox_fossbilling_001',
+            'status' => 'confirming',
+            'is_test' => true,
+            'order' => ['external_id' => 'fossbilling_1901_0', 'amount' => '100', 'currency' => 'USD'],
+        ],
+    ]);
+    $confRes = $liveProc->handle($confBody, signWebhook('whsec_sandbox_fossbilling_secret_001', $confBody, $now), $now);
+    TestRunner::assertEquals(200, $confRes['http_status']);
+    TestRunner::assertEquals('environment_mismatch', $confRes['status']);
+    TestRunner::assertEquals(false, $confRes['applied']);
+    TestRunner::assertEquals('awaiting_payment', $snapshots->findByExternalOrderId('fossbilling_1901_0')['status']);
+    TestRunner::assertEquals(0, count($notes));
+
+    // Paid sandbox webhook while live -> HTTP 200 environment_mismatch, no settlement, idempotent manual-review note
+    $paidSbxBody = (string) json_encode([
+        'event_id' => 'evt_sbx_live_paid_1901',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'invoice_id' => 'inv_sbx_1901',
+            'project_id' => 'prj_sandbox_fossbilling_001',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => ['external_id' => 'fossbilling_1901_0', 'amount' => '100', 'currency' => 'USD'],
+        ],
+    ]);
+    $paidSbxRes = $liveProc->handle($paidSbxBody, signWebhook('whsec_sandbox_fossbilling_secret_001', $paidSbxBody, $now), $now);
+    TestRunner::assertEquals(200, $paidSbxRes['http_status']);
+    TestRunner::assertEquals('environment_mismatch', $paidSbxRes['status']);
+    TestRunner::assertEquals(false, $paidSbxRes['applied']);
+    TestRunner::assertEquals(0, $paidCalls, 'Sandbox paid webhook in live mode must NOT credit or pay invoice.');
+    TestRunner::assertEquals(1, count($notes));
+    TestRunner::assertContains('inv_sbx_1901', $notes[0][1]);
+    TestRunner::assertContains('sandbox', $notes[0][1]);
+    TestRunner::assertContains('live', $notes[0][1]);
+    TestRunner::assertEquals('awaiting_payment', $snapshots->findByExternalOrderId('fossbilling_1901_0')['status']);
+
+    // Second distinct paid event (paid_over) must keep note idempotent
+    $paidOverSbxBody = (string) json_encode([
+        'event_id' => 'evt_sbx_live_paid_over_1901',
+        'event_type' => 'invoice.paid_over',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'invoice_id' => 'inv_sbx_1901',
+            'project_id' => 'prj_sandbox_fossbilling_001',
+            'status' => 'paid_over',
+            'is_test' => true,
+            'order' => ['external_id' => 'fossbilling_1901_0', 'amount' => '100', 'currency' => 'USD'],
+        ],
+    ]);
+    $paidOverRes = $liveProc->handle($paidOverSbxBody, signWebhook('whsec_sandbox_fossbilling_secret_001', $paidOverSbxBody, $now), $now);
+    TestRunner::assertEquals(200, $paidOverRes['http_status']);
+    TestRunner::assertEquals('environment_mismatch', $paidOverRes['status']);
+    TestRunner::assertEquals(0, $paidCalls);
+    TestRunner::assertEquals(1, count($notes), 'Manual-review mismatch note must not duplicate.');
+
+    // Reconciler in live mode MUST skip sandbox row without settling or calling API
+    $liveReconciler = new Reconciler(
+        $liveConfig,
+        $credStore,
+        $snapshots,
+        $liveProc,
+        static fn (string $env): Client => new Client($liveConfig->clientConfig($env), $failTransport),
+        $clock
+    );
+    TestRunner::assertEquals(0, $liveReconciler->run($now, true));
+    TestRunner::assertEquals(0, $paidCalls);
+    TestRunner::assertEquals(0, $httpCalls, 'Reconciler must skip inactive-environment rows.');
+
+    // 2. Live invoice paid while gateway temporarily in SANDBOX -> held, never auto-settled or marked failed/cancelled
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_1902_0',
+        'paymos_invoice_id' => 'inv_live_1902',
+        'platform_ref' => '1902',
+        'client_id' => '20',
+        'amount' => '80',
+        'invoice_total' => '80',
+        'currency' => 'USD',
+        'environment' => 'live',
+        'project_id' => 'prj_live_fossbilling_002',
+        'payment_url' => 'https://checkout.paymos.io/inv_live_1902',
+        'status' => 'awaiting_payment',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+    $credStore->saveSettings(['mode' => 'sandbox']);
+    $sandboxConfig = Config::forWebhooks($credStore);
+    $sbxProc = new CallbackProcessor(
+        $sandboxConfig,
+        $events,
+        $snapshots,
+        static fn (int $id): array => ['id' => $id, 'amount' => '80.00', 'currency' => 'USD', 'paid' => false, 'client_id' => 20],
+        static function () use (&$paidCalls): void { $paidCalls++; },
+        static function (int $id, string $note) use (&$notes): void { $notes[] = [$id, $note]; },
+        static fn (string $env): Client => new Client($sandboxConfig->clientConfig($env), $failTransport),
+        null,
+        $clock
+    );
+    $liveInSbxBody = (string) json_encode([
+        'event_id' => 'evt_live_sbx_paid_1902',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'invoice_id' => 'inv_live_1902',
+            'project_id' => 'prj_live_fossbilling_002',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => ['external_id' => 'fossbilling_1902_0', 'amount' => '80', 'currency' => 'USD'],
+        ],
+    ]);
+    $liveInSbxRes = $sbxProc->handle($liveInSbxBody, signWebhook('whsec_live_fossbilling_secret_002', $liveInSbxBody, $now), $now);
+    TestRunner::assertEquals(200, $liveInSbxRes['http_status']);
+    TestRunner::assertEquals('environment_mismatch', $liveInSbxRes['status']);
+    TestRunner::assertEquals(false, $liveInSbxRes['applied']);
+    TestRunner::assertEquals(0, $paidCalls);
+    TestRunner::assertEquals('awaiting_payment', $snapshots->findByExternalOrderId('fossbilling_1902_0')['status']);
+    TestRunner::assertEquals(2, count($notes));
+
+    // 3. Strict boolean is_test: null, omitted, string, int -> HTTP 400 fail-closed
+    foreach (['null' => ['is_test' => null], 'omitted' => [], 'str' => ['is_test' => 'false'], 'int' => ['is_test' => 0]] as $label => $override) {
+        $data = [
+            'invoice_id' => 'inv_live_1902',
+            'project_id' => 'prj_live_fossbilling_002',
+            'status' => 'paid',
+            'order' => ['external_id' => 'fossbilling_1902_0', 'amount' => '80', 'currency' => 'USD'],
+        ];
+        if (array_key_exists('is_test', $override)) {
+            $data['is_test'] = $override['is_test'];
+        }
+        $badBody = (string) json_encode([
+            'event_id' => 'evt_bad_istest_' . $label,
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => $data,
+        ]);
+        $badRes = $liveProc->handle($badBody, signWebhook('whsec_live_fossbilling_secret_002', $badBody, $now), $now);
+        TestRunner::assertEquals(400, $badRes['http_status'], 'Strict boolean is_test must reject ' . $label);
+        TestRunner::assertEquals(0, $paidCalls);
+    }
+
+    // 4. Legacy pay_gateway.config (mode='live') WITHOUT saved settings in CredentialStore:
+    //    Both Api\Guest::webhook() AND Service::handleAfterAdminCronRun() resolve active mode === 'live'.
+    $legacyDb = new InMemoryDbDriver();
+    $legacyCredStore = new CredentialStore($legacyDb, $salt, $clock);
+    $legacyCredStore->saveCredentials(sampleCredentials(true, true));
+    TestRunner::assertTrue(!$legacyCredStore->hasSavedSettings(), 'Legacy upgraded store has no module settings saved yet.');
+    $legacySnapshots = new SnapshotStore($legacyDb, $clock);
+    $legacySnapshots->save([
+        'external_order_id' => 'fossbilling_1910_0',
+        'paymos_invoice_id' => 'inv_legacy_live_1910',
+        'platform_ref' => '1910',
+        'client_id' => '41',
+        'amount' => '55',
+        'invoice_total' => '55',
+        'currency' => 'USD',
+        'environment' => 'live',
+        'project_id' => 'prj_live_fossbilling_002',
+        'payment_url' => 'https://checkout.paymos.io/inv_legacy_live_1910',
+        'status' => 'awaiting_payment',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+    $legacySnapshots->save([
+        'external_order_id' => 'fossbilling_1911_0',
+        'paymos_invoice_id' => 'inv_legacy_sbx_1911',
+        'platform_ref' => '1911',
+        'client_id' => '42',
+        'amount' => '55',
+        'invoice_total' => '55',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_legacy_sbx_1911',
+        'status' => 'awaiting_payment',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+    $legacySnapshots->save([
+        'external_order_id' => 'fossbilling_1912_0',
+        'paymos_invoice_id' => 'inv_legacy_live_cron_1912',
+        'platform_ref' => '1912',
+        'client_id' => '43',
+        'amount' => '65',
+        'invoice_total' => '65',
+        'currency' => 'USD',
+        'environment' => 'live',
+        'project_id' => 'prj_live_fossbilling_002',
+        'payment_url' => 'https://checkout.paymos.io/inv_legacy_live_cron_1912',
+        'status' => 'awaiting_payment',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+
+    $legacyInvoices = [
+        1910 => (object) ['id' => 1910, 'client_id' => 41, 'status' => 'unpaid', 'total' => '55.00', 'currency' => 'USD'],
+        1911 => (object) ['id' => 1911, 'client_id' => 42, 'status' => 'unpaid', 'total' => '55.00', 'currency' => 'USD'],
+        1912 => (object) ['id' => 1912, 'client_id' => 43, 'status' => 'unpaid', 'total' => '65.00', 'currency' => 'USD'],
+    ];
+    $legacyClients = [
+        41 => (object) ['id' => 41],
+        42 => (object) ['id' => 42],
+        43 => (object) ['id' => 43],
+    ];
+    $legacyDi = [
+        'config' => ['salt' => $salt, 'url' => 'https://billing.example'],
+        'db' => new class($legacyInvoices, $legacyClients) {
+            public array $invoices;
+            public array $clients;
+            public function __construct(array &$invs, array &$clis) { $this->invoices = &$invs; $this->clients = &$clis; }
+            public function findOne(string $model, string $where, array $params): ?object {
+                if ($model === 'PayGateway' && ($params[':gw'] ?? '') === 'Paymos') {
+                    return (object) ['gateway' => 'Paymos', 'config' => json_encode(['mode' => 'live', 'button_text' => 'Legacy Live'])];
+                }
+                return null;
+            }
+            public function getExistingModelById(string $model, int $id): object {
+                if ($model === 'Invoice' && isset($this->invoices[$id])) { return $this->invoices[$id]; }
+                if ($model === 'Client' && isset($this->clients[$id])) { return $this->clients[$id]; }
+                throw new \RuntimeException('Missing');
+            }
+            public function store(object $m): void {}
+        },
+        'mod_service' => static function (string $name) use (&$legacyInvoices): object {
+            if ($name === 'client') {
+                return new class {
+                    public function addFunds(object $client, string $amount, string $desc, array $data): void {}
+                };
+            }
+            return new class($legacyInvoices) {
+                private array $invs;
+                public function __construct(array &$invs) { $this->invs = &$invs; }
+                public function getTotalWithTax(object $m): string { return (string) $m->total; }
+                public function isInvoiceTypeDeposit(object $m): bool { return false; }
+                public function payInvoiceWithCredits(object $m): void { $m->status = 'paid'; }
+            };
+        },
+    ];
+    $legacyTransport = new QueueTransport();
+    $legacyGuest = new GuestApi();
+    $legacyGuest->setDi($legacyDi);
+    $legacyGuest->setDbDriver($legacyDb);
+    $legacyGuest->setCredentialStore($legacyCredStore);
+    $legacyGuest->setClock($clock);
+    $legacyGuest->setClientFactory(static fn (string $env): Client => new Client(Config::forWebhooks($legacyCredStore, ['mode' => 'live'])->clientConfig($env), $legacyTransport));
+    $legacyEmitted = [];
+    $legacyGuest->setResponseEmitter(static function (int $code, array $body) use (&$legacyEmitted): void {
+        $legacyEmitted[] = ['code' => $code, 'body' => $body];
+    });
+
+    // Live webhook on legacy-live store MUST succeed
+    $legLiveBody = (string) json_encode([
+        'event_id' => 'evt_legacy_live_1910',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'invoice_id' => 'inv_legacy_live_1910',
+            'project_id' => 'prj_live_fossbilling_002',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => ['external_id' => 'fossbilling_1910_0', 'amount' => '55', 'currency' => 'USD'],
+        ],
+    ]);
+    $legacyTransport->enqueue(200, [
+        'invoice_id' => 'inv_legacy_live_1910',
+        'project_id' => 'prj_live_fossbilling_002',
+        'status' => 'paid',
+        'is_test' => false,
+        'order' => ['external_id' => 'fossbilling_1910_0', 'amount' => '55', 'currency' => 'USD'],
+    ]);
+    $legacyGuest->setRawBodyProvider(static fn (): string => $legLiveBody);
+    $legacyGuest->setServerProvider(static fn (): array => ['HTTP_X_WEBHOOK_SIGNATURE' => signWebhook('whsec_live_fossbilling_secret_002', $legLiveBody, $now)]);
+    $legacyGuest->webhook();
+    TestRunner::assertEquals(200, $legacyEmitted[0]['code']);
+    TestRunner::assertEquals('paid', $legacyInvoices[1910]->status, 'Legacy pay_gateway.config mode=live must allow live webhook settlement.');
+
+    // Sandbox webhook on legacy-live store MUST be blocked
+    $legSbxBody = (string) json_encode([
+        'event_id' => 'evt_legacy_sbx_1911',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'invoice_id' => 'inv_legacy_sbx_1911',
+            'project_id' => 'prj_sandbox_fossbilling_001',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => ['external_id' => 'fossbilling_1911_0', 'amount' => '55', 'currency' => 'USD'],
+        ],
+    ]);
+    $legacyGuest->setRawBodyProvider(static fn (): string => $legSbxBody);
+    $legacyGuest->setServerProvider(static fn (): array => ['HTTP_X_WEBHOOK_SIGNATURE' => signWebhook('whsec_sandbox_fossbilling_secret_001', $legSbxBody, $now)]);
+    $legacyGuest->webhook();
+    TestRunner::assertEquals(200, $legacyEmitted[1]['code']);
+    TestRunner::assertEquals('environment_mismatch', $legacyEmitted[1]['body']['status']);
+    TestRunner::assertEquals('unpaid', $legacyInvoices[1911]->status, 'Legacy pay_gateway.config mode=live must block sandbox webhook settlement.');
+
+    // Service::handleAfterAdminCronRun() on legacy-live store reconciles live #1912 and skips sandbox #1911!
+    $cronTransport = new class implements TransportInterface {
+        public function request($method, $url, array $headers, $body, $timeoutSeconds) {
+            if (str_contains($url, '/v1/invoices/inv_legacy_live_cron_1912')) {
+                return new HttpResponse(200, (string) json_encode([
+                    'invoice_id' => 'inv_legacy_live_cron_1912',
+                    'project_id' => 'prj_live_fossbilling_002',
+                    'status' => 'paid',
+                    'is_test' => false,
+                    'order' => ['external_id' => 'fossbilling_1912_0', 'amount' => '65', 'currency' => 'USD'],
+                ]), []);
+            }
+            if (str_contains($url, '/v1/refunds')) {
+                return new HttpResponse(200, (string) json_encode(['items' => [], 'next_cursor' => null]), []);
+            }
+            throw new \RuntimeException('Unexpected cron HTTP request: ' . $url);
+        }
+    };
+    $legacyService = new ModuleService();
+    $legacyService->setDi($legacyDi);
+    $legacyService->setDbDriver($legacyDb);
+    $legacyService->setCredentialStore($legacyCredStore);
+    $legacyService->setClock($clock);
+    $legacyService->setClientFactory(static fn (string $env): Client => new Client(Config::forWebhooks($legacyCredStore, ['mode' => 'live'])->clientConfig($env), $cronTransport));
+    $cronOutcome = $legacyService->handleAfterAdminCronRun(null, $now, true);
+    TestRunner::assertEquals(1, $cronOutcome['invoices_reconciled'], 'Legacy-live cron must reconcile live invoice and skip sandbox invoice.');
+    TestRunner::assertEquals('paid', $legacyInvoices[1912]->status);
+    TestRunner::assertEquals('unpaid', $legacyInvoices[1911]->status);
+
+    // 5. External sandbox full-refund isolation (Contract 3): billing invoice #1950 has BOTH sandbox paid snapshot AND live paid snapshot!
+    $extDb = new InMemoryDbDriver();
+    $extCredStore = new CredentialStore($extDb, $salt, $clock);
+    $extCredStore->saveCredentials(sampleCredentials(true, true));
+    $extCredStore->saveSettings(['mode' => 'live']);
+    $extSnapshots = new SnapshotStore($extDb, $clock);
+    $extRefundStore = new RefundIntentStore($extDb, $clock);
+
+    // Earlier sandbox paid snapshot + newer live paid snapshot for the SAME FOSSBilling invoice #1950
+    $extSnapshots->save([
+        'external_order_id' => 'fossbilling_1950_0',
+        'paymos_invoice_id' => 'inv_sbx_1950',
+        'platform_ref' => '1950',
+        'client_id' => '50',
+        'amount' => '120',
+        'invoice_total' => '120',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_1950',
+        'transaction_id' => '0xsbx_tx_1950',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 600,
+        'updated_at' => $now - 600,
+    ]);
+    $extSnapshots->save([
+        'external_order_id' => 'fossbilling_1950_1',
+        'paymos_invoice_id' => 'inv_live_1950',
+        'platform_ref' => '1950',
+        'client_id' => '50',
+        'amount' => '120',
+        'invoice_total' => '120',
+        'currency' => 'USD',
+        'environment' => 'live',
+        'project_id' => 'prj_live_fossbilling_002',
+        'payment_url' => 'https://checkout.paymos.io/inv_live_1950',
+        'transaction_id' => '0xlive_tx_1950',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'renewal_attempt' => 1,
+        'created_at' => $now - 300,
+        'updated_at' => $now - 300,
+    ]);
+    TestRunner::assertEquals(2, count($extSnapshots->findAllPaidByPlatformRef('1950')), 'findAllPaidByPlatformRef must return all paid snapshots across environments without LIMIT 1.');
+
+    $livePaidInvoice1950 = (object) ['id' => 1950, 'client_id' => 50, 'status' => 'paid', 'total' => '120.00', 'currency' => 'USD', 'txn_id' => '0xlive_tx_1950'];
+    $extDi = [
+        'config' => ['salt' => $salt, 'url' => 'https://billing.example'],
+        'db' => new class($livePaidInvoice1950) {
+            public object $inv;
+            public function __construct(object $i) { $this->inv = $i; }
+            public function getExistingModelById(string $model, int $id): object {
+                if ($model === 'Invoice' && $id === 1950) { return $this->inv; }
+                throw new \RuntimeException('Missing');
+            }
+            public function findAll(string $model, string $where, array $params): array {
+                if ($model === 'Transaction' && (int) ($params[':invoice_id'] ?? 0) === 1950) {
+                    return [(object) ['txn_id' => '0xlive_tx_1950']];
+                }
+                return [];
+            }
+            public function store(object $m): void {}
+        },
+    ];
+    $extTransport = new class implements TransportInterface {
+        public function request($method, $url, array $headers, $body, $timeoutSeconds) {
+            if (str_contains($url, '/v1/refunds/wdr_sbx_ext_1950')) {
+                return new HttpResponse(200, (string) json_encode([
+                    'withdrawal_id' => 'wdr_sbx_ext_1950',
+                    'invoice_id' => 'inv_sbx_1950',
+                    'project_id' => 'prj_sandbox_fossbilling_001',
+                    'mode' => 'full',
+                    'external_order_id' => 'dash_sbx_1950',
+                    'status' => 'completed',
+                    'amount' => '120',
+                    'currency' => 'USDT',
+                    'network' => 'TRON',
+                    'first_sender' => 'TSbxSender',
+                    'destination_address' => 'TSbxSender',
+                    'is_test' => true,
+                ]), []);
+            }
+            if (str_contains($url, '/v1/invoices/inv_sbx_1950')) {
+                return new HttpResponse(200, (string) json_encode([
+                    'invoice_id' => 'inv_sbx_1950',
+                    'project_id' => 'prj_sandbox_fossbilling_001',
+                    'status' => 'paid',
+                    'is_test' => true,
+                    'order' => ['external_id' => 'fossbilling_1950_0', 'amount' => '120', 'currency' => 'USD'],
+                ]), []);
+            }
+            throw new \RuntimeException('Unexpected ext refund call: ' . $url);
+        }
+    };
+    $extNative = RefundAdapter::createFossBillingNativeHandler($extDi, $extCredStore, $extSnapshots, $clock);
+
+    // Condition 1: active mode is LIVE -> sandbox external full refund MUST NOT refund live invoice #1950!
+    $extAdapterLive = new RefundAdapter(
+        $extCredStore,
+        $extSnapshots,
+        $extRefundStore,
+        $extNative,
+        static fn (string $env): Client => new Client(Config::forWebhooks($extCredStore)->clientConfig($env), $extTransport),
+        static function (): void {},
+        $clock,
+        null,
+        Config::forWebhooks($extCredStore)
+    );
+    $extAdapterLive->observeExternal([
+        'withdrawal_id' => 'wdr_sbx_ext_1950',
+        'invoice_id' => 'inv_sbx_1950',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'mode' => 'full',
+        'external_order_id' => 'dash_sbx_1950',
+        'is_test' => true,
+    ], 'sandbox');
+    TestRunner::assertEquals('paid', $livePaidInvoice1950->status, 'Sandbox external refund in LIVE mode MUST NOT refund live paid invoice.');
+    $obsLive = $extRefundStore->findExternalByWithdrawalId('wdr_sbx_ext_1950');
+    TestRunner::assertEquals(null, $obsLive['note_id']);
+    TestRunner::assertEquals('refund_external_environment_mismatch', $obsLive['review_reason']);
+    // O1 regression: blocked cross-env sandbox observation MUST NOT block legitimate live admin refund on #1950
+    $extRefundStore->assertNoExternalReview('1950', 'inv_live_1950');
+    $livePanel1950 = $extAdapterLive->panel(1950);
+    TestRunner::assertEquals('inv_live_1950', $livePanel1950['paymos_invoice_id']);
+    TestRunner::assertTrue($livePanel1950['can_refund_full'] === true, 'Blocked cross-env sandbox external refund must not block legitimate live full refund in panel().');
+
+    // Condition 3: even if active mode is switched back to SANDBOX, presence of live paid snapshot on #1950 MUST STILL block projection!
+    $extCredStore->saveSettings(['mode' => 'sandbox']);
+    $extAdapterSbx = new RefundAdapter(
+        $extCredStore,
+        $extSnapshots,
+        $extRefundStore,
+        $extNative,
+        static fn (string $env): Client => new Client(Config::forWebhooks($extCredStore)->clientConfig($env), $extTransport),
+        static function (): void {},
+        $clock,
+        null,
+        Config::forWebhooks($extCredStore)
+    );
+    $extAdapterSbx->observeExternal([
+        'withdrawal_id' => 'wdr_sbx_ext_1950',
+        'invoice_id' => 'inv_sbx_1950',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'mode' => 'full',
+        'external_order_id' => 'dash_sbx_1950',
+        'is_test' => true,
+    ], 'sandbox');
+    TestRunner::assertEquals('paid', $livePaidInvoice1950->status, 'Presence of live paid snapshot MUST block sandbox external refund even in sandbox mode.');
+    $obsCross = $extRefundStore->findExternalByWithdrawalId('wdr_sbx_ext_1950');
+    TestRunner::assertEquals(null, $obsCross['note_id']);
+    TestRunner::assertEquals('refund_external_cross_environment_paid_snapshot', $obsCross['review_reason']);
+
+    // Condition 4: single sandbox snapshot, matching active mode, BUT native invoice holds a DIFFERENT transaction_id -> blocked!
+    $extSnapshots->save([
+        'external_order_id' => 'fossbilling_1951_0',
+        'paymos_invoice_id' => 'inv_sbx_1951',
+        'platform_ref' => '1951',
+        'client_id' => '51',
+        'amount' => '90',
+        'invoice_total' => '90',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_1951',
+        'transaction_id' => '0xsbx_tx_1951',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 200,
+        'updated_at' => $now - 200,
+    ]);
+    $native1951RefundCalled = false;
+    $native1951 = static function (string $cmd, array $in) use ($extSnapshots, &$native1951RefundCalled): array {
+        if ($cmd === 'snapshot') {
+            return [
+                'invoice' => ['id' => 1951, 'status' => 'paid', 'total' => '90.00', 'currency' => 'USD', 'client_id' => '51', 'transaction_ids' => ['0xother_native_payment']],
+                'mapping' => $extSnapshots->findByPaymosInvoiceId('inv_sbx_1951'),
+            ];
+        }
+        if ($cmd === 'marker') {
+            return ['found' => false];
+        }
+        if ($cmd === 'refund_invoice_full') {
+            $native1951RefundCalled = true;
+            return ['native_id' => 'should_not_run'];
+        }
+        return [];
+    };
+    $extTransport1951 = new class implements TransportInterface {
+        public function request($method, $url, array $headers, $body, $timeoutSeconds) {
+            if (str_contains($url, '/v1/refunds/wdr_sbx_ext_1951')) {
+                return new HttpResponse(200, (string) json_encode([
+                    'withdrawal_id' => 'wdr_sbx_ext_1951',
+                    'invoice_id' => 'inv_sbx_1951',
+                    'project_id' => 'prj_sandbox_fossbilling_001',
+                    'mode' => 'full',
+                    'external_order_id' => 'dash_sbx_1951',
+                    'status' => 'completed',
+                    'amount' => '90',
+                    'currency' => 'USDT',
+                    'network' => 'TRON',
+                    'first_sender' => 'TSbxSender1951',
+                    'destination_address' => 'TSbxSender1951',
+                    'is_test' => true,
+                ]), []);
+            }
+            if (str_contains($url, '/v1/invoices/inv_sbx_1951')) {
+                return new HttpResponse(200, (string) json_encode([
+                    'invoice_id' => 'inv_sbx_1951',
+                    'project_id' => 'prj_sandbox_fossbilling_001',
+                    'status' => 'paid',
+                    'is_test' => true,
+                    'order' => ['external_id' => 'fossbilling_1951_0', 'amount' => '90', 'currency' => 'USD'],
+                ]), []);
+            }
+            throw new \RuntimeException('Unexpected 1951 call: ' . $url);
+        }
+    };
+    $extAdapter1951 = new RefundAdapter(
+        $extCredStore,
+        $extSnapshots,
+        $extRefundStore,
+        $native1951,
+        static fn (string $env): Client => new Client(Config::forWebhooks($extCredStore)->clientConfig($env), $extTransport1951),
+        static function (): void {},
+        $clock,
+        null,
+        Config::forWebhooks($extCredStore)
+    );
+    $extAdapter1951->observeExternal([
+        'withdrawal_id' => 'wdr_sbx_ext_1951',
+        'invoice_id' => 'inv_sbx_1951',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'mode' => 'full',
+        'external_order_id' => 'dash_sbx_1951',
+        'is_test' => true,
+    ], 'sandbox');
+    TestRunner::assertTrue(!$native1951RefundCalled, 'Native transaction_id mismatch MUST block refund_invoice_full.');
+    TestRunner::assertEquals('refund_external_native_tx_mismatch', $extRefundStore->findExternalByWithdrawalId('wdr_sbx_ext_1951')['review_reason']);
+
+    // V3 regression: sandbox-only credentials with saved mode='live' MUST NOT silently fall back to 'sandbox' in Config::forWebhooks()
+    $sbxOnlyDb = new InMemoryDbDriver();
+    $sbxOnlyStore = new CredentialStore($sbxOnlyDb, $salt);
+    $sbxOnlyCreds = sampleCredentials();
+    unset($sbxOnlyCreds['live']);
+    $sbxOnlyStore->saveCredentials($sbxOnlyCreds);
+    $sbxOnlyStore->saveSettings(['mode' => 'live']);
+    $sbxOnlyCfg = Config::forWebhooks($sbxOnlyStore);
+    TestRunner::assertEquals('live', $sbxOnlyCfg->environment(), 'Config::forWebhooks must preserve mode=live even when only sandbox credentials exist.');
+
+    $sbxOnlySnaps = new SnapshotStore($sbxOnlyDb, $clock);
+    $sbxOnlySnaps->save([
+        'external_order_id' => 'fossbilling_1952_0',
+        'paymos_invoice_id' => 'inv_sbx_only_1952',
+        'platform_ref' => '1952',
+        'client_id' => '52',
+        'amount' => '45',
+        'invoice_total' => '45',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_only_1952',
+        'status' => 'awaiting_payment',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+    $sbxOnlyPaid = false;
+    $sbxOnlyProc = new CallbackProcessor(
+        $sbxOnlyCfg,
+        new PdoEventStore($sbxOnlyDb, $clock),
+        $sbxOnlySnaps,
+        static fn (int $id): array => ['id' => $id, 'amount' => '45.00', 'currency' => 'USD', 'paid' => false, 'client_id' => 52],
+        static function () use (&$sbxOnlyPaid): void { $sbxOnlyPaid = true; },
+        static function (): void {},
+        static fn (string $env): Client => throw new \RuntimeException('Cross-env mismatch must block before reverse verification'),
+        null,
+        $clock
+    );
+    $sbxOnlyBody = (string) json_encode([
+        'event_id' => 'evt_sbx_only_1952',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'invoice_id' => 'inv_sbx_only_1952',
+            'project_id' => 'prj_sandbox_fossbilling_001',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => ['external_id' => 'fossbilling_1952_0', 'amount' => '45', 'currency' => 'USD'],
+        ],
+    ]);
+    $sbxOnlySig = signWebhook((string) $sbxOnlyCreds['sandbox']['webhook_secret'], $sbxOnlyBody, $now);
+    $sbxOnlyRes = $sbxOnlyProc->handle($sbxOnlyBody, $sbxOnlySig, $now);
+    TestRunner::assertEquals(200, $sbxOnlyRes['http_status']);
+    TestRunner::assertEquals('environment_mismatch', $sbxOnlyRes['status'] ?? null);
+    TestRunner::assertTrue(!$sbxOnlyPaid, 'Sandbox-only credentials with mode=live must block sandbox webhook settlement.');
+
+    $sbxOnlyRec = new Reconciler($sbxOnlyCfg, $sbxOnlyStore, $sbxOnlySnaps, $sbxOnlyProc, static fn (string $env): Client => throw new \RuntimeException('Reconciler must skip sandbox row in live mode'), $clock);
+    TestRunner::assertEquals(0, $sbxOnlyRec->run($now, true), 'Reconciler must skip sandbox row when mode=live even with sandbox-only credentials.');
+
+    // V4 regression: Payment_Adapter_Paymos::getRefundAdapter() must forward legacy pay_gateway.config mode='live' into RefundAdapter
+    $v4Db = new InMemoryDbDriver();
+    $v4CredStore = new CredentialStore($v4Db, $salt);
+    $v4CredStore->saveCredentials(sampleCredentials());
+    TestRunner::assertTrue(!$v4CredStore->hasSavedSettings(), 'Legacy upgrade has no saved module settings yet.');
+    $v4Snaps = new SnapshotStore($v4Db, $clock);
+    $v4Snaps->save([
+        'external_order_id' => 'fossbilling_1953_0',
+        'paymos_invoice_id' => 'inv_sbx_1953',
+        'platform_ref' => '1953',
+        'client_id' => '53',
+        'amount' => '60',
+        'invoice_total' => '60',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_1953',
+        'transaction_id' => '0xsbx_tx_1953',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 120,
+        'updated_at' => $now - 120,
+    ]);
+    $v4Invoice = (object) ['id' => 1953, 'client_id' => 53, 'status' => 'paid', 'total' => '60.00', 'currency' => 'USD', 'txn_id' => '0xsbx_tx_1953'];
+    $v4Adapter = new Payment_Adapter_Paymos(['mode' => 'live']);
+    $v4Adapter->setDi([
+        'config' => ['salt' => $salt, 'url' => 'https://billing.example'],
+        'db' => new class($v4Invoice) {
+            public object $inv;
+            public function __construct(object $i) { $this->inv = $i; }
+            public function getExistingModelById(string $model, int $id): object { return $this->inv; }
+            public function findAll(string $model, string $where, array $params): array { return [(object) ['txn_id' => '0xsbx_tx_1953']]; }
+            public function store(object $m): void {}
+        },
+    ]);
+    $v4Adapter->setDbDriver($v4Db);
+    $v4Adapter->setCredentialStore($v4CredStore);
+    $v4Adapter->setClock($clock);
+    $v4Adapter->setTransport(new class implements TransportInterface {
+        public function request($method, $url, array $headers, $body, $timeoutSeconds) {
+            if (str_contains($url, '/v1/refunds/wdr_sbx_ext_1953')) {
+                return new HttpResponse(200, (string) json_encode([
+                    'withdrawal_id' => 'wdr_sbx_ext_1953',
+                    'invoice_id' => 'inv_sbx_1953',
+                    'project_id' => 'prj_sandbox_fossbilling_001',
+                    'mode' => 'full',
+                    'external_order_id' => 'dash_sbx_1953',
+                    'status' => 'completed',
+                    'amount' => '60',
+                    'currency' => 'USDT',
+                    'network' => 'TRON',
+                    'first_sender' => 'TSbxSender1953',
+                    'destination_address' => 'TSbxSender1953',
+                    'is_test' => true,
+                ]), []);
+            }
+            if (str_contains($url, '/v1/invoices/inv_sbx_1953')) {
+                return new HttpResponse(200, (string) json_encode([
+                    'invoice_id' => 'inv_sbx_1953',
+                    'project_id' => 'prj_sandbox_fossbilling_001',
+                    'status' => 'paid',
+                    'is_test' => true,
+                    'order' => ['external_id' => 'fossbilling_1953_0', 'amount' => '60', 'currency' => 'USD'],
+                ]), []);
+            }
+            throw new \RuntimeException('Unexpected v4 call: ' . $url);
+        }
+    });
+    $v4RefundAdapter = $v4Adapter->getRefundAdapter();
+    $v4RefundAdapter->observeExternal([
+        'withdrawal_id' => 'wdr_sbx_ext_1953',
+        'invoice_id' => 'inv_sbx_1953',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'mode' => 'full',
+        'external_order_id' => 'dash_sbx_1953',
+        'is_test' => true,
+    ], 'sandbox');
+    TestRunner::assertEquals('paid', $v4Invoice->status, 'Payment_Adapter_Paymos legacy mode=live must block sandbox external refund projection.');
+    $v4Obs = (new RefundIntentStore($v4Db, $clock))->findExternalByWithdrawalId('wdr_sbx_ext_1953');
+    TestRunner::assertEquals('refund_external_environment_mismatch', $v4Obs['review_reason'], 'getRefundAdapter must observe active environment=live from legacy gateway config.');
 });
 
 echo "\nResults: {$runner->passed} passed, {$runner->failed} failed.\n";

@@ -291,6 +291,29 @@ final class SnapshotStore
     }
 
     /**
+     * Return all paid snapshots for a FOSSBilling invoice across all environments (without LIMIT 1).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function findAllPaidByPlatformRef(string $platformRef): array
+    {
+        $this->ensureSchema();
+        $rows = $this->db->fetchAll(
+            'SELECT * FROM ' . self::TABLE
+            . " WHERE platform_ref = ? AND (status IN ('paid', 'paid_over') OR final_status IN ('paid', 'paid_over'))"
+            . ' ORDER BY renewal_attempt DESC, updated_at DESC',
+            [$platformRef]
+        );
+
+        $normalized = [];
+        foreach ($rows as $row) {
+            $normalized[] = $this->normalizeRow($row);
+        }
+
+        return $normalized;
+    }
+
+    /**
      * Unpaid snapshots of the last day, oldest first. `$after` (the last row of the previous
      * batch) continues past rows the reconciler skipped without touching them.
      *

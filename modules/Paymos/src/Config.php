@@ -82,10 +82,6 @@ final class Config
         }
 
         $mode = self::resolveMode($mergedParams);
-        if (!isset($normalized[$mode])) {
-            $keys = array_keys($normalized);
-            $mode = (string) $keys[0];
-        }
 
         $buttonText = isset($mergedParams['button_text']) && is_scalar($mergedParams['button_text'])
             ? trim((string) $mergedParams['button_text'])

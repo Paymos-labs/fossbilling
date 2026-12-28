@@ -607,6 +607,13 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
             throw new \RuntimeException('refund_admin_access_denied');
         };
 
+        $refundConfig = null;
+        try {
+            $refundConfig = $this->resolveWebhookConfig();
+        } catch (\Throwable $e) {
+            $refundConfig = null;
+        }
+
         $this->refundAdapter = new RefundAdapter(
             $credentialStore,
             $snapshotStore,
@@ -618,7 +625,8 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
             } : null),
             $authorize,
             $this->clockCallback(),
-            $this->loggerCallback()
+            $this->loggerCallback(),
+            $refundConfig
         );
 
         return $this->refundAdapter;

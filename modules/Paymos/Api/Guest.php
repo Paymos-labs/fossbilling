@@ -320,7 +320,8 @@ class Guest extends GuestApiBase
             $refundStore->ensureSchema();
         }
 
-        $config = Config::forWebhooks($credentialStore);
+        $legacySettings = $credentialStore->hasSavedSettings() ? [] : Service::readGatewaySettings($this->di);
+        $config = Config::forWebhooks($credentialStore, $legacySettings);
         $callbacks = CallbackProcessor::createFossBillingCallbacks($this->di, null, null, $this->clock);
         $refundAdapter = $service->buildRefundAdapter($credentialStore, $snapshotStore, $refundStore);
 

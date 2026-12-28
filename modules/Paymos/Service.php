@@ -240,7 +240,8 @@ class Service implements ModuleDiInterface
             $eventStore = new PdoEventStore($driver, $this->clock);
             $snapshotStore = new SnapshotStore($driver, $this->clock);
             $refundStore = new RefundIntentStore($driver, $this->clock);
-            $config = Config::forWebhooks($credentialStore);
+            $legacySettings = $credentialStore->hasSavedSettings() ? [] : self::readGatewaySettings($this->di);
+            $config = Config::forWebhooks($credentialStore, $legacySettings);
             $callbacks = CallbackProcessor::createFossBillingCallbacks($this->di, null, null, $this->clock, $this->logger);
 
             $refundAdapter = $this->buildRefundAdapter($credentialStore, $snapshotStore, $refundStore);
@@ -465,6 +466,12 @@ class Service implements ModuleDiInterface
             $this->logger
         );
 
+        $config = null;
+        if ($credentialStore->isConnected()) {
+            $legacySettings = $credentialStore->hasSavedSettings() ? [] : self::readGatewaySettings($this->di);
+            $config = Config::forWebhooks($credentialStore, $legacySettings);
+        }
+
         return new RefundAdapter(
             $credentialStore,
             $snapshotStore,
@@ -473,7 +480,8 @@ class Service implements ModuleDiInterface
             $this->clientFactory,
             $authorize,
             $this->clock,
-            $this->logger
+            $this->logger,
+            $config
         );
     }
 

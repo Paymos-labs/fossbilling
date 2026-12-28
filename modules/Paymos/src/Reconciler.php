@@ -6,6 +6,7 @@ namespace PaymosFossBilling;
 
 use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReconciler;
 use Paymos\Plugin\StatusMapper;
 
@@ -102,6 +103,14 @@ final class Reconciler
             if ($paymosInvoiceId === '' || !$this->config->hasEnvironment($environment)) {
                 continue;
             }
+            if (!EnvironmentGuard::isSettlementAllowed($environment, $this->config->environment())) {
+                $this->log('warning', 'Skipping invoice reconciliation from inactive environment.', [
+                    'paymos_invoice_id' => $paymosInvoiceId,
+                    'attempt_environment' => $environment,
+                    'active_environment' => $this->config->environment(),
+                ]);
+                continue;
+            }
 
             try {
                 $reconciler = new InvoiceReconciler($this->client($environment));
@@ -167,11 +176,10 @@ final class Reconciler
      */
     private function snapshotMatches(array $row, array $invoice): bool
     {
-        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test'])) {
+        if (!EnvironmentGuard::isSettlementAllowed($row['environment'] ?? null, $this->config->environment())) {
             return false;
         }
-        $expectedIsTest = strtolower(trim((string) ($row['environment'] ?? ''))) === 'sandbox';
-        if ($invoice['is_test'] !== $expectedIsTest) {
+        if (!EnvironmentGuard::matchesIsTest($invoice['is_test'] ?? null, $row['environment'] ?? null)) {
             return false;
         }
 

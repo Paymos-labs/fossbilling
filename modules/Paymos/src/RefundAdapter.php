@@ -7,6 +7,7 @@ namespace PaymosFossBilling;
 use Paymos\Client;
 use Paymos\Exception\ApiException;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\ExternalRefundObservation;
 use Paymos\Plugin\NativeProjectionResult;
 use Paymos\Plugin\NativeRefundProjectorInterface;
@@ -69,6 +70,8 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     /** @var callable(string, string, array<string, mixed>): void|null */
     private $logger;
 
+    private ?Config $config;
+
     /**
      * @param callable(string, array<string, mixed>): array<string, mixed> $native
      * @param callable(string): Client|null $clientFactory
@@ -84,7 +87,8 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         ?callable $clientFactory = null,
         ?callable $authorize = null,
         ?callable $clock = null,
-        ?callable $logger = null
+        ?callable $logger = null,
+        ?Config $config = null
     ) {
         $this->credentialStore = $credentialStore;
         $this->snapshotStore = $snapshotStore;
@@ -98,6 +102,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             return time();
         };
         $this->logger = $logger;
+        $this->config = $config;
     }
 
     /**
@@ -189,7 +194,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $snapshot = $this->nativeCall('snapshot', ['invoice_id' => (int) $intent->paymentKey()]);
             $this->assertMapping($snapshot, $intent);
             $this->assertOriginalPaid($snapshot);
-            $this->store->assertNoExternalReview($intent->paymentKey());
+            $this->store->assertNoExternalReview($intent->paymentKey(), $intent->invoiceId());
 
             if ($intent->mode() === RefundStates::FULL && $this->buildFullDraft($snapshot) !== $intent->fullDraft()) {
                 return 'refund_native_draft_changed';
@@ -437,7 +442,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             || !is_string($wire['withdrawal_id']) || $wire['withdrawal_id'] === ''
             || !is_string($wire['invoice_id']) || $wire['invoice_id'] === ''
             || !is_string($wire['project_id']) || $wire['project_id'] === ''
-            || $wire['is_test'] !== ($environment === 'sandbox')
+            || !EnvironmentGuard::matchesIsTest($wire['is_test'], $environment)
         ) {
             throw new \RuntimeException('refund_callback_scope_missing');
         }
@@ -477,7 +482,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         if (!isset($signal['withdrawal_id'], $signal['invoice_id'])
             || !is_string($signal['withdrawal_id']) || $signal['withdrawal_id'] === ''
             || !is_string($signal['invoice_id']) || $signal['invoice_id'] === ''
-            || ($signal['is_test'] ?? null) !== ($environment === 'sandbox')
+            || !EnvironmentGuard::matchesIsTest($signal['is_test'] ?? null, $environment)
         ) {
             throw new \RuntimeException('refund_callback_scope_missing');
         }
@@ -519,7 +524,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             throw new \RuntimeException('refund_external_scope_conflict');
         }
 
-        $this->store->withPaymentLock($paymentKey, function () use ($refund, $paymentKey): void {
+        $this->store->withPaymentLock($paymentKey, function () use ($refund, $paymentKey, $environment): void {
             $old = $this->store->findExternalByWithdrawalId($refund->withdrawalId());
             $row = ExternalRefundObservation::fold($old, $refund, $paymentKey);
 
@@ -541,39 +546,60 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                     $row['note_id'] = (string) ($res['native_id'] ?? ('paymos_external_' . $refund->withdrawalId()));
                     $row['review_reason'] = null;
                 } else {
-                    // Completed full refund initiated in Paymos Dashboard: project natively via FOSSBilling 2.0 external_reversal / 0.7 fallback.
-                    $snapshot = $this->nativeCall('snapshot', ['invoice_id' => (int) $paymentKey]);
-                    $existingMarker = $this->nativeCall('marker', [
-                        'invoice_id' => (int) $paymentKey,
-                        'operation_id' => 'external_' . $refund->withdrawalId(),
-                        'withdrawal_id' => $refund->withdrawalId(),
-                        'mode' => RefundStates::FULL,
-                    ]);
-
-                    if (!empty($existingMarker['found'])) {
-                        $row['note_id'] = (string) ($existingMarker['native_id'] ?? ('paymos_refund_' . $refund->withdrawalId()));
-                        $row['review_reason'] = null;
+                    // Contract 3: verify all 4 isolation conditions before any native full-refund projection.
+                    $normalizedEnv = EnvironmentGuard::normalize($environment);
+                    if (!EnvironmentGuard::isSettlementAllowed($environment, $this->activeEnvironment())) {
+                        $row['review_reason'] = 'refund_external_environment_mismatch';
+                    } elseif ($this->hasOppositeEnvironmentPaidSnapshot($paymentKey, $normalizedEnv)) {
+                        $row['review_reason'] = 'refund_external_cross_environment_paid_snapshot';
                     } else {
-                        try {
-                            $this->assertOriginalPaid($snapshot);
-                            $draft = $this->buildFullDraft($snapshot);
-                            $note = 'Full refund from Paymos Dashboard completed (withdrawal ' . $refund->withdrawalId() . ').';
-                            $res = $this->nativeCall('refund_invoice_full', [
-                                'invoice_id' => (int) $paymentKey,
-                                'operation_id' => 'external_' . $refund->withdrawalId(),
-                                'withdrawal_id' => $refund->withdrawalId(),
-                                'paymos_invoice_id' => $refund->invoiceId(),
-                                'original_transaction_id' => (string) ($draft['original_transaction_id'] ?? ''),
-                                'amount_decimal' => $draft['amount_decimal'],
-                                'amount_minor' => $draft['amount_minor'],
-                                'currency' => $draft['currency'],
-                                'client_id' => $draft['client_id'],
-                                'note' => $note,
-                            ]);
-                            $row['note_id'] = (string) ($res['native_id'] ?? ('paymos_refund_' . $refund->withdrawalId()));
+                        $existingMarker = $this->nativeCall('marker', [
+                            'invoice_id' => (int) $paymentKey,
+                            'operation_id' => 'external_' . $refund->withdrawalId(),
+                            'withdrawal_id' => $refund->withdrawalId(),
+                            'mode' => RefundStates::FULL,
+                        ]);
+
+                        if (!empty($existingMarker['found'])) {
+                            $row['note_id'] = (string) ($existingMarker['native_id'] ?? ('paymos_refund_' . $refund->withdrawalId()));
                             $row['review_reason'] = null;
-                        } catch (\Throwable $e) {
-                            $row['review_reason'] = 'refund_unbound_full_projection_review';
+                        } else {
+                            try {
+                                $snapshot = $this->nativeCall('snapshot', [
+                                    'invoice_id' => (int) $paymentKey,
+                                    'paymos_invoice_id' => $refund->invoiceId(),
+                                    'environment' => $normalizedEnv,
+                                ]);
+                                $mapping = is_array($snapshot['mapping'] ?? null) ? $snapshot['mapping'] : [];
+                                if ((string) ($mapping['platform_ref'] ?? $paymentKey) !== $paymentKey
+                                    || (string) ($mapping['paymos_invoice_id'] ?? '') !== $refund->invoiceId()
+                                    || EnvironmentGuard::normalize($mapping['environment'] ?? '') !== $normalizedEnv
+                                ) {
+                                    $row['review_reason'] = 'refund_external_snapshot_mismatch';
+                                } elseif (!$this->nativeTransactionMatchesSnapshot($snapshot, $mapping, $refund)) {
+                                    $row['review_reason'] = 'refund_external_native_tx_mismatch';
+                                } else {
+                                    $this->assertOriginalPaid($snapshot);
+                                    $draft = $this->buildFullDraft($snapshot);
+                                    $note = 'Full refund from Paymos Dashboard completed (withdrawal ' . $refund->withdrawalId() . ').';
+                                    $res = $this->nativeCall('refund_invoice_full', [
+                                        'invoice_id' => (int) $paymentKey,
+                                        'operation_id' => 'external_' . $refund->withdrawalId(),
+                                        'withdrawal_id' => $refund->withdrawalId(),
+                                        'paymos_invoice_id' => $refund->invoiceId(),
+                                        'original_transaction_id' => (string) ($draft['original_transaction_id'] ?? ''),
+                                        'amount_decimal' => $draft['amount_decimal'],
+                                        'amount_minor' => $draft['amount_minor'],
+                                        'currency' => $draft['currency'],
+                                        'client_id' => $draft['client_id'],
+                                        'note' => $note,
+                                    ]);
+                                    $row['note_id'] = (string) ($res['native_id'] ?? ('paymos_refund_' . $refund->withdrawalId()));
+                                    $row['review_reason'] = null;
+                                }
+                            } catch (\Throwable $e) {
+                                $row['review_reason'] = 'refund_unbound_full_projection_review';
+                            }
                         }
                     }
                 }
@@ -714,17 +740,28 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                 ];
             }
 
+            $mapping = is_array($snapshot) && isset($snapshot['mapping']) && is_array($snapshot['mapping']) ? $snapshot['mapping'] : [];
+            $invoice = is_array($snapshot) && isset($snapshot['invoice']) && is_array($snapshot['invoice']) ? $snapshot['invoice'] : [];
+            $activePaymosInvoiceId = trim((string) ($mapping['paymos_invoice_id'] ?? ''));
+
             $externalViews = [];
             foreach ($this->store->externalObservationsForPayment($paymentKey) as $row) {
                 $obs = $row['observation'];
-                if (($obs['mode'] ?? '') === RefundStates::FULL && ($obs['status'] ?? '') === 'completed') {
-                    $hasCompletedFull = true;
-                }
-                if (($obs['mode'] ?? '') === RefundStates::OVERPAYMENT && ($obs['status'] ?? '') === 'completed') {
-                    $hasCompletedOverpayment = true;
-                }
-                if (($row['review_reason'] ?? null) !== null) {
-                    $hasBlocking = true;
+                $obsInvoiceId = trim((string) ($obs['invoice_id'] ?? ''));
+                $isForeignCrossEnvBlocked = $activePaymosInvoiceId !== ''
+                    && $obsInvoiceId !== ''
+                    && $obsInvoiceId !== $activePaymosInvoiceId
+                    && in_array($row['review_reason'] ?? null, ['refund_external_environment_mismatch', 'refund_external_cross_environment_paid_snapshot'], true);
+                if (!$isForeignCrossEnvBlocked) {
+                    if (($obs['mode'] ?? '') === RefundStates::FULL && ($obs['status'] ?? '') === 'completed') {
+                        $hasCompletedFull = true;
+                    }
+                    if (($obs['mode'] ?? '') === RefundStates::OVERPAYMENT && ($obs['status'] ?? '') === 'completed') {
+                        $hasCompletedOverpayment = true;
+                    }
+                    if (($row['review_reason'] ?? null) !== null) {
+                        $hasBlocking = true;
+                    }
                 }
                 $externalViews[] = [
                     'withdrawal_id' => $obs['withdrawal_id'],
@@ -736,9 +773,6 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                     'note_id' => $row['note_id'],
                 ];
             }
-
-            $mapping = is_array($snapshot) && isset($snapshot['mapping']) && is_array($snapshot['mapping']) ? $snapshot['mapping'] : [];
-            $invoice = is_array($snapshot) && isset($snapshot['invoice']) && is_array($snapshot['invoice']) ? $snapshot['invoice'] : [];
             $env = (string) ($mapping['environment'] ?? '');
             $refundsCapable = false;
             if (in_array($env, ['sandbox', 'live'], true)) {
@@ -987,8 +1021,39 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             if ($command === 'snapshot') {
                 $invoiceId = (int) ($input['invoice_id'] ?? 0);
                 $invoice = ($callbacks['loadInvoice'])($invoiceId);
-                $mapping = $snapshotStore->findPaidByPlatformRef((string) $invoiceId)
-                    ?? $snapshotStore->findLatestByPlatformRef((string) $invoiceId);
+                $requestedPaymosInvoiceId = isset($input['paymos_invoice_id']) && is_string($input['paymos_invoice_id'])
+                    ? trim($input['paymos_invoice_id'])
+                    : '';
+                $requestedEnvironment = isset($input['environment']) && is_string($input['environment'])
+                    ? EnvironmentGuard::normalize($input['environment'])
+                    : '';
+
+                if ($requestedPaymosInvoiceId !== '' || $requestedEnvironment !== '') {
+                    $mapping = null;
+                    if ($requestedPaymosInvoiceId !== '') {
+                        $candidate = $snapshotStore->findByPaymosInvoiceId($requestedPaymosInvoiceId);
+                        if (is_array($candidate)
+                            && (string) ($candidate['platform_ref'] ?? '') === (string) $invoiceId
+                            && ($requestedEnvironment === '' || EnvironmentGuard::normalize($candidate['environment'] ?? '') === $requestedEnvironment)
+                        ) {
+                            $mapping = $candidate;
+                        }
+                    }
+                    if ($mapping === null) {
+                        foreach ($snapshotStore->findAllPaidByPlatformRef((string) $invoiceId) as $candidate) {
+                            if (($requestedPaymosInvoiceId === '' || (string) ($candidate['paymos_invoice_id'] ?? '') === $requestedPaymosInvoiceId)
+                                && ($requestedEnvironment === '' || EnvironmentGuard::normalize($candidate['environment'] ?? '') === $requestedEnvironment)
+                            ) {
+                                $mapping = $candidate;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    $mapping = $snapshotStore->findPaidByPlatformRef((string) $invoiceId)
+                        ?? $snapshotStore->findLatestByPlatformRef((string) $invoiceId);
+                }
+
                 if (!is_array($invoice) || !is_array($mapping)) {
                     throw new \RuntimeException('refund_payment_mapping_missing');
                 }
@@ -999,6 +1064,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                         'total' => (string) ($invoice['amount'] ?? ''),
                         'currency' => strtoupper((string) ($invoice['currency'] ?? '')),
                         'client_id' => (string) ($invoice['client_id'] ?? ''),
+                        'transaction_ids' => self::extractNativeTransactionIds($di, $invoiceId, $invoice),
                         'raw' => $invoice['raw'] ?? null,
                     ],
                     'mapping' => $mapping,
@@ -1173,6 +1239,199 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
             throw new \RuntimeException('Unsupported native refund command: ' . $command);
         };
+    }
+
+    private function activeEnvironment(): string
+    {
+        if ($this->config !== null) {
+            return $this->config->environment();
+        }
+
+        $settings = $this->credentialStore->loadSettings();
+        return (string) ($settings['mode'] ?? 'sandbox');
+    }
+
+    private function hasOppositeEnvironmentPaidSnapshot(string $paymentKey, string $normalizedEnvironment): bool
+    {
+        foreach ($this->snapshotStore->findAllPaidByPlatformRef($paymentKey) as $paidRow) {
+            $paidEnv = EnvironmentGuard::normalize($paidRow['environment'] ?? '');
+            if ($paidEnv !== '' && $paidEnv !== $normalizedEnvironment) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Contract 3 condition 4: when the native invoice/transaction carries a transaction ID,
+     * verify it matches the refund's bound snapshot (tx_hash or paymos_invoice_id).
+     *
+     * @param array<string, mixed> $snapshot
+     * @param array<string, mixed> $mapping
+     */
+    private function nativeTransactionMatchesSnapshot(array $snapshot, array $mapping, VerifiedRefund $refund): bool
+    {
+        $nativeTxIds = [];
+        $invoice = is_array($snapshot['invoice'] ?? null) ? $snapshot['invoice'] : [];
+        foreach (['transaction_id', 'txn_id'] as $key) {
+            if (isset($invoice[$key]) && is_scalar($invoice[$key]) && trim((string) $invoice[$key]) !== '') {
+                $nativeTxIds[] = trim((string) $invoice[$key]);
+            }
+        }
+        if (isset($invoice['transaction_ids']) && is_array($invoice['transaction_ids'])) {
+            foreach ($invoice['transaction_ids'] as $id) {
+                if (is_scalar($id) && trim((string) $id) !== '') {
+                    $nativeTxIds[] = trim((string) $id);
+                }
+            }
+        }
+        if (isset($snapshot['transaction']) && is_object($snapshot['transaction'])) {
+            $txObj = $snapshot['transaction'];
+            foreach (['txn_id', 'transaction_id'] as $prop) {
+                if (isset($txObj->{$prop}) && is_scalar($txObj->{$prop}) && trim((string) $txObj->{$prop}) !== '') {
+                    $nativeTxIds[] = trim((string) $txObj->{$prop});
+                }
+            }
+            if (method_exists($txObj, 'getTxnId')) {
+                $val = $txObj->getTxnId();
+                if (is_scalar($val) && trim((string) $val) !== '') {
+                    $nativeTxIds[] = trim((string) $val);
+                }
+            }
+        }
+
+        $nativeTxIds = array_values(array_unique($nativeTxIds));
+        if (count($nativeTxIds) === 0) {
+            return true;
+        }
+
+        $expected = [];
+        foreach ([
+            $mapping['transaction_id'] ?? '',
+            $mapping['paymos_invoice_id'] ?? '',
+            $refund->invoiceId(),
+        ] as $candidate) {
+            if (is_scalar($candidate) && trim((string) $candidate) !== '') {
+                $expected[] = trim((string) $candidate);
+            }
+        }
+        $expected = array_values(array_unique($expected));
+        if (count($expected) === 0) {
+            return false;
+        }
+
+        foreach ($nativeTxIds as $actual) {
+            if (in_array($actual, $expected, true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Collect native FOSSBilling transaction IDs attached to the invoice (when available).
+     *
+     * @param mixed $di
+     * @param array<string, mixed> $invoice
+     * @return array<int, string>
+     */
+    private static function extractNativeTransactionIds($di, int $invoiceId, array $invoice): array
+    {
+        $ids = [];
+        $push = static function ($val) use (&$ids): void {
+            if (is_scalar($val) && trim((string) $val) !== '') {
+                $ids[] = trim((string) $val);
+            }
+        };
+
+        $raw = $invoice['raw'] ?? null;
+        if (is_object($raw)) {
+            foreach (['getTxnId', 'getTransactionId'] as $method) {
+                if (method_exists($raw, $method)) {
+                    try {
+                        $push($raw->{$method}());
+                    } catch (\Throwable $e) {
+                        // Ignore.
+                    }
+                }
+            }
+            foreach (['txn_id', 'transaction_id'] as $prop) {
+                if (isset($raw->{$prop})) {
+                    $push($raw->{$prop});
+                }
+            }
+            if (method_exists($raw, 'getTransactions')) {
+                try {
+                    $txs = $raw->getTransactions();
+                    if (is_iterable($txs)) {
+                        foreach ($txs as $tx) {
+                            if (is_object($tx)) {
+                                if (method_exists($tx, 'getTxnId')) {
+                                    $push($tx->getTxnId());
+                                } elseif (isset($tx->txn_id)) {
+                                    $push($tx->txn_id);
+                                }
+                            }
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    // Ignore.
+                }
+            }
+        } elseif (is_array($raw)) {
+            $push($raw['txn_id'] ?? null);
+            $push($raw['transaction_id'] ?? null);
+        }
+
+        $db = self::readDiKey($di, 'db');
+        if (is_object($db) && method_exists($db, 'findAll')) {
+            try {
+                $rows = $db->findAll('Transaction', 'invoice_id = :invoice_id', [':invoice_id' => $invoiceId]);
+                if (is_iterable($rows)) {
+                    foreach ($rows as $tx) {
+                        if (is_object($tx) && isset($tx->txn_id)) {
+                            $push($tx->txn_id);
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Ignore in minimal mocks.
+            }
+        }
+
+        $em = self::readDiKey($di, 'em');
+        if (is_object($em) && method_exists($em, 'getConnection')) {
+            try {
+                $conn = $em->getConnection();
+                $fetched = null;
+                if (is_object($conn) && method_exists($conn, 'fetchFirstColumn')) {
+                    $fetched = $conn->fetchFirstColumn('SELECT txn_id FROM transaction WHERE invoice_id = ?', [$invoiceId]);
+                } elseif (is_object($conn) && method_exists($conn, 'executeQuery')) {
+                    $res = $conn->executeQuery('SELECT txn_id FROM transaction WHERE invoice_id = ?', [$invoiceId]);
+                    if (is_object($res) && method_exists($res, 'fetchFirstColumn')) {
+                        $fetched = $res->fetchFirstColumn();
+                    }
+                } elseif ($conn instanceof \PDO || (is_object($conn) && method_exists($conn, 'getNativeConnection'))) {
+                    $pdo = $conn instanceof \PDO ? $conn : $conn->getNativeConnection();
+                    if ($pdo instanceof \PDO) {
+                        $stmt = $pdo->prepare('SELECT txn_id FROM transaction WHERE invoice_id = ?');
+                        $stmt->execute([$invoiceId]);
+                        $fetched = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+                    }
+                }
+                if (is_array($fetched)) {
+                    foreach ($fetched as $val) {
+                        $push($val);
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Ignore in minimal mocks.
+            }
+        }
+
+        return array_values(array_unique($ids));
     }
 
     /**
