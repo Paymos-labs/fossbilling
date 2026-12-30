@@ -5494,5 +5494,386 @@ $runner->test('Environment isolation: sandbox-in-live, live-in-sandbox, strict b
     TestRunner::assertEquals('refund_external_environment_mismatch', $v4Obs['review_reason'], 'getRefundAdapter must observe active environment=live from legacy gateway config.');
 });
 
+$runner->test('B9-03 & D8-04: cross-env checkout isolation and stale refunds_enabled=false removal', function (): void {
+    $salt = 'test-fossbilling-salt-b903-d804';
+    $now = 1776105000;
+    $clock = static fn (): int => $now;
+    $db = new InMemoryDbDriver();
+    $credStore = new CredentialStore($db, $salt, $clock);
+    $credStore->saveCredentials(sampleCredentials(false, true)); // D8-04: refunds_enabled=false with valid contract v1
+    $credStore->saveSettings(['mode' => 'live']);
+    $snapshots = new SnapshotStore($db, $clock);
+    $liveConfig = Config::forWebhooks($credStore, ['mode' => 'live']);
+
+    // B9-03 Case 1: Sandbox paid_late_noted snapshot must NOT block LIVE checkout
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_2001_0',
+        'paymos_invoice_id' => 'inv_sbx_late_2001',
+        'platform_ref' => '2001',
+        'client_id' => '61',
+        'amount' => '30',
+        'invoice_total' => '30',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_late_2001',
+        'status' => 'expired',
+        'paid_late_noted' => 'evt_sbx_late_2001',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+    // B9-03 Case 2: Open sandbox snapshot must NOT invoke closeBeforeReplacing or block LIVE checkout
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_2002_0',
+        'paymos_invoice_id' => 'inv_sbx_open_2002',
+        'platform_ref' => '2002',
+        'client_id' => '62',
+        'amount' => '40',
+        'invoice_total' => '40',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_sbx_open_2002',
+        'status' => 'awaiting_payment',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+
+    $transport = new QueueTransport();
+    $transport->enqueue(201, [
+        'invoice_id' => 'inv_live_2001_1',
+        'project_id' => 'prj_live_fossbilling_002',
+        'status' => 'awaiting_client',
+        'is_test' => false,
+        'payment_url' => 'https://checkout.paymos.io/inv_live_2001_1',
+    ]);
+    $transport->enqueue(201, [
+        'invoice_id' => 'inv_live_2002_1',
+        'project_id' => 'prj_live_fossbilling_002',
+        'status' => 'awaiting_client',
+        'is_test' => false,
+        'payment_url' => 'https://checkout.paymos.io/inv_live_2002_1',
+    ]);
+
+    $checkout = new CheckoutService(
+        $liveConfig,
+        $snapshots,
+        static fn (Config $c, ?string $e): Client => new Client($c->clientConfig($e), $transport),
+        null,
+        $clock
+    );
+    $res2001 = $checkout->createCheckout(['id' => 2001, 'status' => 'unpaid', 'total' => '30.00', 'currency' => 'USD', 'client_id' => 61]);
+    TestRunner::assertEquals('inv_live_2001_1', $res2001['paymos_invoice_id'], 'Sandbox paid_late_noted must not block LIVE checkout.');
+    TestRunner::assertEquals('live', $res2001['environment']);
+
+    $res2002 = $checkout->createCheckout(['id' => 2002, 'status' => 'unpaid', 'total' => '40.00', 'currency' => 'USD', 'client_id' => 62]);
+    TestRunner::assertEquals('inv_live_2002_1', $res2002['paymos_invoice_id'], 'Open sandbox invoice must not block LIVE checkout.');
+    TestRunner::assertEquals('live', $res2002['environment']);
+    TestRunner::assertEquals(2, count($transport->requests()), 'Only the two LIVE POST /v1/invoices calls must be made (no sandbox cancel).');
+
+    // D8-04: Cached refunds_enabled=false with valid invoice_refunds_v1 + refund_contract_version=1 MUST allow panel() and preflight()/submit()
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_2003_0',
+        'paymos_invoice_id' => 'inv_live_rf_2003',
+        'platform_ref' => '2003',
+        'client_id' => '63',
+        'amount' => '75',
+        'invoice_total' => '75',
+        'currency' => 'USD',
+        'environment' => 'live',
+        'project_id' => 'prj_live_fossbilling_002',
+        'payment_url' => 'https://checkout.paymos.io/inv_live_rf_2003',
+        'transaction_id' => '0xtx_2003',
+        'status' => 'paid_over',
+        'final_status' => 'paid_over',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+    $rfPosts = 0;
+    $rfTransport = new class($rfPosts) implements TransportInterface {
+        public int $posts;
+        public string $extId = '';
+        public function __construct(int &$posts) { $this->posts = &$posts; }
+        public function request($method, $url, array $headers, $body, $timeoutSeconds) {
+            if ($method === 'GET' && str_contains($url, '/v1/invoices/inv_live_rf_2003')) {
+                return new HttpResponse(200, (string) json_encode([
+                    'invoice_id' => 'inv_live_rf_2003',
+                    'project_id' => 'prj_live_fossbilling_002',
+                    'status' => 'paid_over',
+                    'is_test' => false,
+                    'order' => ['external_id' => 'fossbilling_2003_0', 'amount' => '75', 'currency' => 'USD'],
+                    'refund_summary' => [
+                        'can_refund_full' => true,
+                        'can_refund_overpayment' => true,
+                        'full_refund_amount' => '75',
+                        'overpayment_refund_amount' => '3',
+                    ],
+                ]), []);
+            }
+            if ($method === 'POST' && str_ends_with($url, '/v1/refunds')) {
+                $this->posts++;
+                $decoded = json_decode((string) $body, true);
+                $this->extId = (string) ($decoded['external_order_id'] ?? '');
+                return new HttpResponse(201, (string) json_encode(['withdrawal_id' => 'wdr_live_2003', 'status' => 'created']), []);
+            }
+            if ($method === 'GET' && str_contains($url, '/v1/refunds/wdr_live_2003')) {
+                return new HttpResponse(200, (string) json_encode([
+                    'withdrawal_id' => 'wdr_live_2003',
+                    'invoice_id' => 'inv_live_rf_2003',
+                    'project_id' => 'prj_live_fossbilling_002',
+                    'mode' => 'full',
+                    'external_order_id' => $this->extId,
+                    'status' => 'created',
+                    'amount' => '75',
+                    'currency' => 'USDT',
+                    'network' => 'TRON',
+                    'first_sender' => 'TSender2003',
+                    'destination_address' => 'TSender2003',
+                    'is_test' => false,
+                ]), []);
+            }
+            throw new \RuntimeException("Unexpected request: {$method} {$url}");
+        }
+    };
+    $native2003 = static function (string $cmd, array $in) use ($snapshots): array {
+        if ($cmd === 'snapshot') {
+            return [
+                'invoice' => ['id' => 2003, 'client_id' => 63, 'status' => 'paid', 'total' => '75.00', 'currency' => 'USD'],
+                'mapping' => $snapshots->findByExternalOrderId('fossbilling_2003_0'),
+                'transactions' => [['txn_id' => '0xtx_2003']],
+            ];
+        }
+        return ['found' => false];
+    };
+    $refundStore2003 = new RefundIntentStore($db, $clock);
+    $refundAdapter2003 = new RefundAdapter(
+        $credStore,
+        $snapshots,
+        $refundStore2003,
+        $native2003,
+        static fn (string $env): Client => new Client($liveConfig->clientConfig($env), $rfTransport),
+        static function (): void {},
+        $clock
+    );
+    $panel2003 = $refundAdapter2003->panel(2003);
+    TestRunner::assertTrue($panel2003['refunds_capable'], 'D8-04: cached refunds_enabled=false must NOT set refunds_capable=false.');
+    TestRunner::assertTrue($panel2003['can_refund_full'], 'D8-04: cached refunds_enabled=false must NOT disable can_refund_full.');
+    TestRunner::assertTrue($panel2003['can_refund_overpayment'], 'D8-04: cached refunds_enabled=false must NOT disable can_refund_overpayment.');
+
+    $intent2003 = $refundAdapter2003->submit([
+        'invoice_id' => 2003,
+        'mode' => RefundStates::FULL,
+        'request_token' => RefundIntentStore::uuid(),
+    ]);
+    TestRunner::assertEquals(1, $rfPosts, 'D8-04: submit must proceed to Paymos API despite cached refunds_enabled=false.');
+    TestRunner::assertEquals('wdr_live_2003', $intent2003->withdrawalId());
+});
+
+$runner->test('R10-A4-04: Foreign withdrawal.* refund (0 API calls), foreign invoice.*, and non-transient 4xx return HTTP 200 + dedup commit while preserving 503 for transient errors', function (): void {
+    $salt = 'test-fossbilling-salt-r10-a4-04';
+    $now = 1776200000;
+    $clock = static fn (): int => $now;
+    $db = new InMemoryDbDriver();
+    $credStore = new CredentialStore($db, $salt, $clock);
+    $credStore->saveCredentials(sampleCredentials(true, true));
+    $credStore->saveSettings(['mode' => 'live']);
+    $config = Config::forWebhooks($credStore, ['mode' => 'live']);
+    $eventStore = new PdoEventStore($db, $clock);
+    $snapshots = new SnapshotStore($db, $clock);
+    $refundStore = new RefundIntentStore($db, $clock);
+
+    $transport = new QueueTransport();
+    $clientFactory = static fn (string $env): Client => new Client($config->clientConfig($env), $transport);
+    $notes = [];
+    $paidCalls = 0;
+
+    $refundAdapter = new RefundAdapter(
+        $credStore,
+        $snapshots,
+        $refundStore,
+        static fn (string $cmd, array $in): array => ['found' => false],
+        $clientFactory,
+        static function (): void {},
+        $clock,
+        null,
+        $config
+    );
+
+    $processor = new CallbackProcessor(
+        $config,
+        $eventStore,
+        $snapshots,
+        static fn (int $id): array => ['id' => $id, 'amount' => '50.00', 'currency' => 'USD', 'paid' => false, 'client_id' => 91],
+        static function () use (&$paidCalls): void { $paidCalls++; },
+        static function (int $invoiceId, string $note) use (&$notes): void { $notes[] = [$invoiceId, $note]; },
+        $clientFactory,
+        static function (\Paymos\Webhook\WebhookEvent $event, string $env) use ($refundAdapter): void {
+            $refundAdapter->callback($event, $env);
+        },
+        $clock
+    );
+
+    $liveSecret = 'whsec_live_fossbilling_secret_002';
+
+    // 1. Foreign withdrawal.* refund (unknown Paymos invoice_id on shared project) -> HTTP 200, 0 API calls, dedup committed
+    $foreignRefundBody = (string) json_encode([
+        'event_id' => 'evt_r10_foreign_wdr_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'type' => 'refund',
+            'withdrawal_id' => 'wdr_foreign_store_1',
+            'invoice_id' => 'inv_foreign_store_1',
+            'project_id' => 'prj_live_fossbilling_002',
+            'mode' => 'full',
+            'external_order_id' => 'other_store_refund_1',
+            'is_test' => false,
+        ],
+    ]);
+    $foreignRefundSig = signWebhook($liveSecret, $foreignRefundBody, $now);
+    $resForeignWdr = $processor->handle($foreignRefundBody, $foreignRefundSig, $now);
+    TestRunner::assertEquals(200, $resForeignWdr['http_status'], 'Foreign withdrawal.* refund must return HTTP 200.');
+    TestRunner::assertEquals(0, count($transport->requests()), 'Foreign withdrawal.* refund must make 0 outbound API calls.');
+    TestRunner::assertTrue($eventStore->isCommitted('evt_r10_foreign_wdr_1'), 'Foreign withdrawal.* refund must commit dedup.');
+    $dupForeignWdr = $processor->handle($foreignRefundBody, $foreignRefundSig, $now);
+    TestRunner::assertEquals(200, $dupForeignWdr['http_status']);
+    TestRunner::assertEquals('duplicate', $dupForeignWdr['status']);
+
+    // 2. Foreign invoice.* missing local snapshot -> HTTP 200 ignored_foreign_invoice, 0 API calls, dedup committed
+    $foreignInvBody = (string) json_encode([
+        'event_id' => 'evt_r10_foreign_inv_1',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'invoice_id' => 'inv_other_platform_99',
+            'project_id' => 'prj_other_project_999',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => ['external_id' => 'shopify_order_99', 'amount' => '75', 'currency' => 'USD'],
+        ],
+    ]);
+    $foreignInvSig = signWebhook($liveSecret, $foreignInvBody, $now);
+    $resForeignInv = $processor->handle($foreignInvBody, $foreignInvSig, $now);
+    TestRunner::assertEquals(200, $resForeignInv['http_status'], 'Foreign invoice.* must return HTTP 200.');
+    TestRunner::assertEquals('ignored_foreign_invoice', $resForeignInv['status'], 'Foreign invoice.* status must be ignored_foreign_invoice.');
+    TestRunner::assertEquals(0, count($transport->requests()), 'Foreign invoice.* must make 0 outbound API calls.');
+    TestRunner::assertTrue($eventStore->isCommitted('evt_r10_foreign_inv_1'), 'Foreign invoice.* must commit dedup.');
+
+    // Seed local live snapshot for invoice #2101
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_2101_0',
+        'paymos_invoice_id' => 'inv_r10_2101',
+        'platform_ref' => '2101',
+        'client_id' => '91',
+        'amount' => '50',
+        'invoice_total' => '50',
+        'currency' => 'USD',
+        'environment' => 'live',
+        'project_id' => 'prj_live_fossbilling_002',
+        'payment_url' => 'https://checkout.paymos.io/inv_r10_2101',
+        'status' => 'awaiting_payment',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 60,
+        'updated_at' => $now - 60,
+    ]);
+
+    // 3. Non-transient 4xx ApiException (400, 403, 404, 410, 422) -> HTTP 200 manual_review + note + dedup committed
+    foreach ([400, 403, 404, 410, 422] as $code) {
+        $evId = 'evt_r10_4xx_' . $code;
+        $body = (string) json_encode([
+            'event_id' => $evId,
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => [
+                'invoice_id' => 'inv_r10_2101',
+                'project_id' => 'prj_live_fossbilling_002',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'fossbilling_2101_0', 'amount' => '50', 'currency' => 'USD'],
+            ],
+        ]);
+        $sig = signWebhook($liveSecret, $body, $now);
+        $transport->enqueue($code, [
+            'type' => 'https://paymos.io/docs/errors/codes#not_found',
+            'title' => 'Client Error',
+            'status' => $code,
+            'detail' => 'Permanent client error ' . $code,
+            'code' => 'not_found',
+        ], ['content-type' => 'application/problem+json']);
+        $res4xx = $processor->handle($body, $sig, $now);
+        TestRunner::assertEquals(200, $res4xx['http_status'], "Non-transient HTTP {$code} ApiException must return HTTP 200.");
+        TestRunner::assertEquals('manual_review', $res4xx['status'], "Non-transient HTTP {$code} must report manual_review.");
+        TestRunner::assertTrue($eventStore->isCommitted($evId), "Non-transient HTTP {$code} must commit dedup.");
+        $dup4xx = $processor->handle($body, $sig, $now);
+        TestRunner::assertEquals(200, $dup4xx['http_status']);
+        TestRunner::assertEquals('duplicate', $dup4xx['status']);
+    }
+    TestRunner::assertTrue(count($notes) >= 1, 'Permanent 4xx reverse-verify failure must record manual-review note.');
+
+    // 4. Permanent reverse-verification mismatch -> HTTP 200 manual_review + dedup committed
+    $mismatchBody = (string) json_encode([
+        'event_id' => 'evt_r10_mismatch_1',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => $now,
+        'data' => [
+            'invoice_id' => 'inv_r10_2101',
+            'project_id' => 'prj_live_fossbilling_002',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => ['external_id' => 'fossbilling_2101_0', 'amount' => '50', 'currency' => 'USD'],
+        ],
+    ]);
+    $mismatchSig = signWebhook($liveSecret, $mismatchBody, $now);
+    $transport->enqueue(200, [
+        'invoice_id' => 'inv_r10_2101',
+        'project_id' => 'prj_wrong_remote',
+        'status' => 'paid',
+        'is_test' => false,
+        'order' => ['external_id' => 'fossbilling_2101_0', 'amount' => '50', 'currency' => 'USD'],
+    ]);
+    $resMismatch = $processor->handle($mismatchBody, $mismatchSig, $now);
+    TestRunner::assertEquals(200, $resMismatch['http_status'], 'Permanent reverse-verify mismatch must return HTTP 200.');
+    TestRunner::assertEquals('manual_review', $resMismatch['status']);
+    TestRunner::assertTrue($eventStore->isCommitted('evt_r10_mismatch_1'), 'Permanent reverse-verify mismatch must commit dedup.');
+
+    // 5. Transient 408 / 429 / 503 MUST still return HTTP 503 and release dedup for retry
+    foreach ([408, 429, 503] as $transientCode) {
+        $evId = 'evt_r10_transient_' . $transientCode;
+        $body = (string) json_encode([
+            'event_id' => $evId,
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => [
+                'invoice_id' => 'inv_r10_2101',
+                'project_id' => 'prj_live_fossbilling_002',
+                'status' => 'paid',
+                'is_test' => false,
+                'order' => ['external_id' => 'fossbilling_2101_0', 'amount' => '50', 'currency' => 'USD'],
+            ],
+        ]);
+        $sig = signWebhook($liveSecret, $body, $now);
+        $transport->enqueue($transientCode, [
+            'type' => 'about:blank',
+            'title' => 'Transient',
+            'status' => $transientCode,
+            'detail' => 'Retry later',
+            'code' => 'unavailable',
+        ], ['retry-after' => '0']);
+        $resTransient = $processor->handle($body, $sig, $now);
+        TestRunner::assertEquals(503, $resTransient['http_status'], "Transient HTTP {$transientCode} must preserve HTTP 503.");
+        TestRunner::assertTrue(!$eventStore->isCommitted($evId), "Transient HTTP {$transientCode} must NOT commit dedup.");
+    }
+
+    TestRunner::assertEquals(0, $paidCalls, 'None of the foreign/4xx/mismatch/transient deliveries may credit the invoice.');
+});
+
 echo "\nResults: {$runner->passed} passed, {$runner->failed} failed.\n";
 exit($runner->failed === 0 ? 0 : 1);

@@ -206,9 +206,6 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             ) {
                 return 'refund_reconnect_required';
             }
-            if ($config['refunds_enabled'] !== true) {
-                return 'refunds_not_enabled';
-            }
 
             try {
                 $invoice = $this->client($intent->environment())->invoices()->get($intent->invoiceId());
@@ -453,7 +450,15 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
 
         if ($intent === null) {
-            // Refund initiated directly in Paymos Dashboard/API: verify via GET and project cleanly.
+            // Check local snapshotStore BEFORE making outbound API calls so foreign-store
+            // or manual-invoice withdrawal.* refunds on a shared Paymos project return HTTP 200
+            // with 0 outbound API calls instead of 2x GET amplification + 409 retry storms.
+            $localSnapshot = $this->snapshotStore->findByPaymosInvoiceId($wire['invoice_id']);
+            if ($localSnapshot === null || !is_numeric($localSnapshot['platform_ref'] ?? null)) {
+                return;
+            }
+            // Refund initiated directly in Paymos Dashboard/API for a local FOSSBilling invoice:
+            // verify via GET and project cleanly.
             $this->observeExternal($wire, $environment);
             return;
         }
@@ -780,7 +785,6 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                     $cfg = $this->credentialStore->refundConfig($env);
                     $refundsCapable = in_array('invoice_refunds_v1', $cfg['capabilities'], true)
                         && $cfg['refund_contract_version'] === 1
-                        && $cfg['refunds_enabled'] === true
                         && $cfg['project_id'] === ($mapping['project_id'] ?? '');
                 } catch (\Throwable $e) {
                     $refundsCapable = false;

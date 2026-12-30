@@ -7,6 +7,12 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.0.13] - 2026-12-30
+
+- fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+- chore: bundle Paymos PHP SDK v1.14.2
+- chore: rebuild canonical CMS package
+
 ## [1.0.12] - 2026-12-28
 
 - security(plugins): enforce active-environment isolation and strict boolean is_test across 26 packages

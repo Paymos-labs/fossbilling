@@ -220,9 +220,9 @@ final class CallbackProcessor
                 'duplicate' => false,
             ];
         } catch (ApiException $e) {
-            $this->releaseEvent($rememberedEventId);
             $code = $e->statusCode();
             if ($code === 429 || $code >= 500 || $code === 408 || $code === 0) {
+                $this->releaseEvent($rememberedEventId);
                 $this->log('warning', 'Transient upstream Paymos API error during webhook: ' . $e->getMessage());
                 return [
                     'http_status' => 503,
@@ -231,6 +231,35 @@ final class CallbackProcessor
                     'duplicate' => false,
                 ];
             }
+            if ($code >= 400 && $code < 500) {
+                if ($rememberedEventId !== null) {
+                    try {
+                        $this->commitEvent($rememberedEventId);
+                    } catch (\Throwable $commitError) {
+                        $this->releaseEvent($rememberedEventId);
+                        $this->log('error', 'Storage error committing non-transient 4xx webhook event: ' . $commitError->getMessage());
+                        return [
+                            'http_status' => 500,
+                            'status' => 'storage_error',
+                            'message' => 'Storage error while processing webhook.',
+                            'duplicate' => false,
+                        ];
+                    }
+                }
+                $this->log('warning', 'Non-transient Paymos API 4xx during webhook (manual review, no retry): ' . $e->getMessage(), [
+                    'status_code' => $code,
+                    'error_code' => $e->errorCode(),
+                    'event_id' => $rememberedEventId,
+                ]);
+                return [
+                    'http_status' => 200,
+                    'status' => 'manual_review',
+                    'message' => 'Non-transient upstream Paymos API error recorded for manual review.',
+                    'duplicate' => false,
+                    'event_id' => $rememberedEventId,
+                ];
+            }
+            $this->releaseEvent($rememberedEventId);
             $this->log('error', 'Paymos API error during webhook: ' . $e->getMessage());
             return [
                 'http_status' => 502,
@@ -342,7 +371,31 @@ final class CallbackProcessor
         if ($snapshot === null && $event->invoiceId() !== '') {
             $snapshot = $this->snapshotStore->findByPaymosInvoiceId($event->invoiceId());
         }
-        if ($snapshot === null || CheckoutService::isPendingIntent($snapshot)) {
+        if ($snapshot === null) {
+            if (!EnvironmentGuard::isSettlementAllowed($environment, $this->config->environment())) {
+                $note = EnvironmentGuard::mismatchNote($event->invoiceId(), $environment, $this->config->environment());
+                $this->log('warning', 'Ignored webhook for unmatched snapshot from inactive environment.', [
+                    'invoice_id' => $event->invoiceId(),
+                    'attempt_environment' => $environment,
+                    'active_environment' => $this->config->environment(),
+                    'event_type' => $event->type(),
+                ]);
+                return ['status' => 'environment_mismatch', 'applied' => false, 'message' => $note];
+            }
+            $this->log('info', 'Ignored foreign Paymos invoice webhook without a local FOSSBilling snapshot.', [
+                'invoice_id' => $event->invoiceId(),
+                'project_id' => $event->projectId(),
+                'external_order_id' => $event->externalOrderId(),
+                'environment' => $environment,
+                'event_type' => $event->type(),
+            ]);
+            return [
+                'status' => 'ignored_foreign_invoice',
+                'applied' => false,
+                'message' => 'Foreign invoice ignored.',
+            ];
+        }
+        if (CheckoutService::isPendingIntent($snapshot)) {
             if (!EnvironmentGuard::isSettlementAllowed($environment, $this->config->environment())) {
                 $note = EnvironmentGuard::mismatchNote($event->invoiceId(), $environment, $this->config->environment());
                 $this->log('warning', 'Ignored webhook for unmatched snapshot from inactive environment.', [
@@ -378,7 +431,14 @@ final class CallbackProcessor
         // invoice.paid_late is note-only and arrives AFTER a terminal unpaid status by definition.
         if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
             if ($reverseVerify) {
-                $this->assertReverseVerified($event, $snapshot, $environment, $billingInvoiceId);
+                $verifyFailure = $this->assertReverseVerified($event, $snapshot, $environment, $billingInvoiceId);
+                if ($verifyFailure !== null) {
+                    return [
+                        'status' => 'manual_review',
+                        'applied' => false,
+                        'message' => 'Paymos reverse verification failed: ' . $verifyFailure,
+                    ];
+                }
             }
 
             $newlyNoted = $this->snapshotStore->recordPaidLateNote(
@@ -401,7 +461,14 @@ final class CallbackProcessor
         }
 
         if ($reverseVerify && $this->requiresReverseVerify($action)) {
-            $this->assertReverseVerified($event, $snapshot, $environment, $billingInvoiceId);
+            $verifyFailure = $this->assertReverseVerified($event, $snapshot, $environment, $billingInvoiceId);
+            if ($verifyFailure !== null) {
+                return [
+                    'status' => 'manual_review',
+                    'applied' => false,
+                    'message' => 'Paymos reverse verification failed: ' . $verifyFailure,
+                ];
+            }
         }
 
         // The webhook, ipn.php and the cron reconciler can reach one invoice at the same time;
@@ -1049,23 +1116,39 @@ final class CallbackProcessor
 
     /**
      * @param array<string, mixed> $snapshot
+     * @return string|null Failure reason on permanent reverse-verification mismatch, or null when verified.
      */
-    private function assertReverseVerified(WebhookEvent $event, array $snapshot, string $environment, int $billingInvoiceId): void
+    private function assertReverseVerified(WebhookEvent $event, array $snapshot, string $environment, int $billingInvoiceId): ?string
     {
-        $result = (new InvoiceReverseVerifier($this->client($environment)))->verify($event, [
-            'invoice_id' => (string) $snapshot['paymos_invoice_id'],
-            'project_id' => (string) $snapshot['project_id'],
-            'external_order_id' => (string) $snapshot['external_order_id'],
-            'amount' => (string) $snapshot['amount'],
-            'currency' => (string) $snapshot['currency'],
-            'environment' => $environment,
-        ]);
+        try {
+            $result = (new InvoiceReverseVerifier($this->client($environment)))->verify($event, [
+                'invoice_id' => (string) $snapshot['paymos_invoice_id'],
+                'project_id' => (string) $snapshot['project_id'],
+                'external_order_id' => (string) $snapshot['external_order_id'],
+                'amount' => (string) $snapshot['amount'],
+                'currency' => (string) $snapshot['currency'],
+                'environment' => $environment,
+            ]);
+        } catch (ApiException $e) {
+            $code = $e->statusCode();
+            if ($code >= 400 && $code < 500 && $code !== 408 && $code !== 429) {
+                $this->addNoteOnce(
+                    (string) $snapshot['external_order_id'],
+                    $billingInvoiceId,
+                    'Manual review: Paymos reverse verification returned permanent API error HTTP ' . $code
+                    . ' (' . ($e->errorCode() !== '' ? $e->errorCode() : 'api_error') . ').'
+                );
+            }
+            throw $e;
+        }
 
         if (!$result->isVerified()) {
             $reason = $result->reason() !== '' ? $result->reason() : 'reverse_verification_failed';
             $this->addNoteOnce((string) $snapshot['external_order_id'], $billingInvoiceId, 'Manual review: Paymos reverse verification failed (' . $reason . ').');
-            throw new \RuntimeException('manual_review: Paymos reverse verification failed: ' . $reason);
+            return $reason;
         }
+
+        return null;
     }
 
     private function requiresReverseVerify(string $action): bool
