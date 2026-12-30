@@ -4569,7 +4569,7 @@ $runner->test('Audit #11/#12/#18/#20: Collision-free client_balance rel_id, Chec
     TestRunner::assertEquals(409, $res409['http_status'], 'Write conflict must map to HTTP 409');
 });
 
-$runner->test('Audit #16/#19/#24/#25/#26/#28: ISO 4217 0/2/3-decimal refunds, uninstall external guard, UTF-8 button_text, README 1.12.0, panel() throttle, GUID staging dir', function () use ($pluginRoot): void {
+$runner->test('Audit #16/#19/#24/#25/#26/#28: ISO 4217 0/2/3-decimal refunds, uninstall external guard, UTF-8 button_text, README 1.14.2, panel() throttle, GUID staging dir', function () use ($pluginRoot): void {
     // Bug #16: ISO 4217 currency precision (0 for JPY/KRW/VND, 3 for KWD/BHD/JOD/OMR/TND, 2 default)
     TestRunner::assertEquals(0, RefundAdapter::currencyMinorUnits('JPY'));
     TestRunner::assertEquals(0, RefundAdapter::currencyMinorUnits('KRW'));
@@ -4692,14 +4692,15 @@ $runner->test('Audit #16/#19/#24/#25/#26/#28: ISO 4217 0/2/3-decimal refunds, un
     $cyrillic121 = str_repeat('Ж', 121);
     TestRunner::assertThrows(\InvalidArgumentException::class, static fn () => $credStore->saveSettings(['mode' => 'sandbox', 'button_text' => $cyrillic121]), '120 characters');
 
-    // Bug #25: All shipped README files declare paymos/php-sdk >= 1.12.0
+    // Bug #25: All shipped README files declare paymos/php-sdk >= 1.14.2
     $readmeFiles = glob($pluginRoot . '/README*.md');
     TestRunner::assertTrue(is_array($readmeFiles) && count($readmeFiles) > 0, 'Expected README*.md files in plugin root');
     foreach ($readmeFiles as $readmePath) {
         $readmeFile = basename($readmePath);
         $text = (string) file_get_contents($readmePath);
-        TestRunner::assertContains('paymos/php-sdk >= 1.12.0', $text, $readmeFile . ' must reference SDK >= 1.12.0');
+        TestRunner::assertContains('paymos/php-sdk >= 1.14.2', $text, $readmeFile . ' must reference SDK >= 1.14.2');
         TestRunner::assertNotContains('1.11.0', $text, $readmeFile . ' must not contain stale 1.11.0 floor');
+        TestRunner::assertNotContains('1.12.0', $text, $readmeFile . ' must not contain stale 1.12.0 floor');
     }
 
     // Bug #28: build-fossbilling-plugin.ps1 uses a GUID staging directory and copies docs into modules/Paymos/
