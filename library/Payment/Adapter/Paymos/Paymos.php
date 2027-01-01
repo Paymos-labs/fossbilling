@@ -442,6 +442,10 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
      */
     public function refundPayment(string $txnId, float $amount, string $currency, array $metadata = []): string
     {
+        if (!is_finite($amount) || $amount <= 0.0) {
+            throw new Payment_Exception('Refund amount must be a positive finite number.');
+        }
+
         $locale = Translation::resolveLocale(null, $this->di);
         $trimmedTxn = trim($txnId);
 
@@ -473,10 +477,11 @@ class Payment_Adapter_Paymos extends Payment_AdapterAbstract implements
 
         $input = $metadata;
         $input['invoice_id'] = $invoiceId;
-        if (is_finite($amount) && $amount > 0.0) {
-            $formatted = rtrim(rtrim(sprintf('%.12F', $amount), '0'), '.');
-            $input['amount'] = $formatted !== '' ? $formatted : '0';
+        $formatted = rtrim(rtrim(sprintf('%.12F', $amount), '0'), '.');
+        if ($formatted === '' || $formatted === '0') {
+            throw new Payment_Exception('Refund amount must be a positive finite number.');
         }
+        $input['amount'] = $formatted;
         $trimmedCurrency = strtoupper(trim($currency));
         if ($trimmedCurrency !== '') {
             $input['currency'] = $trimmedCurrency;

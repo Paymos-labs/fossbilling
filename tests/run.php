@@ -5876,5 +5876,56 @@ $runner->test('R10-A4-04: Foreign withdrawal.* refund (0 API calls), foreign inv
     TestRunner::assertEquals(0, $paidCalls, 'None of the foreign/4xx/mismatch/transient deliveries may credit the invoice.');
 });
 
+$runner->test('Class 2 security: Payment_Adapter_Paymos::refundPayment fails closed on zero, negative, NaN, and INF amounts', function (): void {
+    $now = 1700001000;
+    $clock = static fn (): int => $now;
+    $db = new InMemoryDbDriver();
+    $credStore = new CredentialStore($db, 'test_salt_fossbilling_class2_refund_0123456789abcdef', $clock);
+    $credStore->ensureSchema();
+    $credStore->saveCredentials(sampleCredentials());
+    $snapshots = new SnapshotStore($db, $clock);
+    $snapshots->ensureSchema();
+    $refundStore = new RefundIntentStore($db, $clock);
+    $refundStore->ensureSchema();
+
+    $snapshots->save([
+        'external_order_id' => 'fossbilling_899_0',
+        'paymos_invoice_id' => 'inv_adapt_899',
+        'platform_ref' => '899',
+        'client_id' => '89',
+        'amount' => '50',
+        'invoice_total' => '50',
+        'currency' => 'USD',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_sandbox_fossbilling_001',
+        'payment_url' => 'https://checkout.paymos.io/inv_adapt_899',
+        'transaction_id' => '0xtx_adapt_899',
+        'status' => 'paid',
+        'final_status' => 'paid',
+        'renewal_attempt' => 0,
+        'created_at' => $now - 100,
+        'updated_at' => $now - 100,
+    ]);
+
+    $transport = new QueueTransport();
+    $adapter = new Payment_Adapter_Paymos(['mode' => 'sandbox']);
+    $adapter->setDbDriver($db);
+    $adapter->setCredentialStore($credStore);
+    $adapter->setTransport($transport);
+    $adapter->setClock($clock);
+    $adapter->setRefundAuthorize(static function (): void {});
+
+    foreach ([0.0, -5.0, NAN, INF, -INF] as $badAmount) {
+        TestRunner::assertThrows(
+            \Payment_Exception::class,
+            static fn () => $adapter->refundPayment('0xtx_adapt_899', $badAmount, 'USD', ['invoice_id' => 899]),
+            'Refund amount must be a positive finite number.'
+        );
+    }
+
+    TestRunner::assertEquals([], $transport->requests(), 'Invalid refund amounts must never reach Paymos API.');
+    TestRunner::assertEquals([], $db->refundIntents, 'Invalid refund amounts must never create refund intents.');
+});
+
 echo "\nResults: {$runner->passed} passed, {$runner->failed} failed.\n";
 exit($runner->failed === 0 ? 0 : 1);
